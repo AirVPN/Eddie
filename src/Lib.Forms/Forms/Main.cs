@@ -193,7 +193,8 @@ namespace Eddie.Forms.Forms
 				//m_windowNotifyIcon.Click += new EventHandler(notifyIcon_Click);				
 				m_windowsNotifyIcon.ContextMenuStrip = mnuMain;
 
-				MinimizeInTray = true;
+				// A layout saved minimized is restored hidden only when the tray icon can bring the window back.
+				MinimizeInTray = Engine.Instance.ProfileOptions.GetBool("gui.tray_show");
 			}
 
 			mnuUpdater.Visible = false;
@@ -1094,7 +1095,7 @@ namespace Eddie.Forms.Forms
 
 		private void tabMain_TabSwitch()
 		{
-			// Under Linux, to close context menù.
+			// Under Linux, to close context menu.
 			if (mnuAreas.Visible)
 				mnuAreas.Close();
 			if (mnuServers.Visible)
@@ -1215,9 +1216,39 @@ namespace Eddie.Forms.Forms
 				return;
 
 			SkinReference.FontName = Engine.Instance.ProfileOptions.Get("gui.font.normal.name");
-			SkinReference.FontSize = Engine.Instance.ProfileOptions.GetFloat("gui.font.normal.size");
+			SkinReference.FontSize = SkinReference.ParseFontSize(Engine.Instance.ProfileOptions.Get("gui.font.normal.size"));
+			if ((SkinReference.FontSize != 0) && (SkinReference.IsFontSizeValid(SkinReference.FontSize) == false))
+			{
+				Engine.Instance.Logs.Log(LogType.Warning, "Custom UI font size '" + SkinReference.FontSize.ToString(System.Globalization.CultureInfo.InvariantCulture) + "' is not valid (" + SkinReference.FontSizeMin.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-" + SkinReference.FontSizeMax.ToString(System.Globalization.CultureInfo.InvariantCulture) + "), default size in use."); // TOTRANSLATE
+				SkinReference.FontSize = 0;
+			}
 
 			Skin.ClearFontCache();
+
+			if (SkinReference.FontName != "")
+			{
+				bool usable = false;
+				try
+				{
+					using (Bitmap bitmap = new Bitmap(1, 1))
+					using (Graphics g = Graphics.FromImage(bitmap))
+					{
+						g.MeasureString("Eddie", Skin.FontNormal);
+					}
+					usable = true;
+				}
+				catch (Exception)
+				{
+				}
+
+				if (usable == false)
+				{
+					Engine.Instance.Logs.Log(LogType.Warning, "Custom UI font '" + SkinReference.FontName + "' cannot be used, default font in use."); // TOTRANSLATE
+					SkinReference.FontName = "";
+					SkinReference.FontSize = 0;
+					Skin.ClearFontCache();
+				}
+			}
 		}
 
 		public void Resizing()

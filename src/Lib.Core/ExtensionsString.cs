@@ -139,6 +139,7 @@ namespace Eddie.Core
 		{
 			string result = str;
 			result = result.RegExReplace("[a-zA-Z0-9+/]{30,}=", "{base64-omissis}");
+			result = result.RegExReplace("\\b[0-9a-fA-F]{32}\\b", "{hex-omissis}"); // OpenVPN static key line
 			return result;
 		}
 
@@ -146,7 +147,7 @@ namespace Eddie.Core
 		{
 			// Normalize. Output can look strange, but has it's logic :P
 			v1 = v1.Replace(" ", ".").Replace(",", ".").Replace("_", ".").Replace("-", ".").PruneCharsNotIn("0123456789.");
-			v2 = v2.Replace(" ", ".").Replace(", ", ".").Replace("_", ".").Replace("-", ".").PruneCharsNotIn("0123456789.");
+			v2 = v2.Replace(" ", ".").Replace(",", ".").Replace("_", ".").Replace("-", ".").PruneCharsNotIn("0123456789.");
 
 			char[] splitTokens = new char[] { '.', ',' };
 			string[] tokens1 = v1.Split(splitTokens, StringSplitOptions.RemoveEmptyEntries);

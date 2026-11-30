@@ -789,6 +789,23 @@ namespace Eddie.Core
 			TerminateExit.Wait();
 		}
 
+#if EDDIE_DOTNET
+		private System.Runtime.InteropServices.PosixSignalRegistration m_signalTerm;
+
+		// Linux and macOS: SIGTERM starts the exit that a console break starts, in place of ending the process.
+		protected void RegisterExitOnSigTerm()
+		{
+			if (OperatingSystem.IsWindows())
+				return;
+
+			m_signalTerm = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, delegate (System.Runtime.InteropServices.PosixSignalContext context)
+			{
+				context.Cancel = true;
+				ExitStart();
+			});
+		}
+#endif
+
 		public string GetVersionShow()
 		{
 			string v = Constants.VersionDesc;
@@ -2266,8 +2283,12 @@ namespace Eddie.Core
 		{
 			Json j = new Json();
 			j["message"].Value = m_mainStatusMessage;
+			j["server_name"].Value = "";
 			if (IsConnected())
 			{
+				ConnectionInfo currentServer = CurrentServer;
+				if (currentServer != null)
+					j["server_name"].Value = currentServer.DisplayName;
 				j["app_icon"].Value = "normal";
 				j["app_color"].Value = "green";
 				j["action_icon"].Value = "connected";

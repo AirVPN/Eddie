@@ -303,7 +303,8 @@ Section "Uninstall"
 	Delete "$INSTDIR\ndp481-web.exe"
 	Delete "$INSTDIR\Uninstall.exe"
 
-	!insertmacro MUI_STARTMENU_GETFOLDER Application $MUI_TEMP
+	SetShellVarContext all
+	!insertmacro MUI_STARTMENU_GETFOLDER Application $STARTMENU_FOLDER
 	Delete "$SMPROGRAMS\$STARTMENU_FOLDER\Eddie VPN - AirVPN.lnk"	
 	Delete "$SMPROGRAMS\$STARTMENU_FOLDER\Website.lnk"
 	Delete "$SMPROGRAMS\$STARTMENU_FOLDER\Website AirVPN.lnk"
@@ -327,7 +328,7 @@ Section "Uninstall"
 	programDeleteLoopDone:  
 
 	;Delete empty start menu parent directories
-	StrCpy $MUI_TEMP "$SMPROGRAMS\$MUI_TEMP"
+	StrCpy $MUI_TEMP "$SMPROGRAMS\$STARTMENU_FOLDER"
 	
 	startMenuDeleteLoop:
 		ClearErrors
@@ -415,7 +416,15 @@ Function CheckAndInstallVCRuntime
 	ReadRegDWORD $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\{@arch}" "Major"
 	ReadRegDWORD $1 HKLM "SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\{@arch}" "Minor"
 
+	; 32-bit Windows has no WOW6432Node
+	IfErrors 0 Detected
+	ClearErrors
+	ReadRegDWORD $0 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{@arch}" "Major"
+	ReadRegDWORD $1 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{@arch}" "Minor"
+
 	IfErrors NotDetected
+
+	Detected:
 
 	${If} $0 < 14
 		Goto NotDetected

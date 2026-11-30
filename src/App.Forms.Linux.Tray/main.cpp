@@ -79,8 +79,11 @@ Icon embedding:
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#define TRAY_ICON_FILE_NORMAL       "/icons/appindicator.png"
-#define TRAY_ICON_FILE_GRAY         "/icons/appindicator-gray.png"
+// Icons by name inside the icons directory, exported as IconThemePath: StatusNotifierItem hosts resolve IconName
+// as a theme icon name, and some (COSMIC) do not accept a file path there.
+#define TRAY_ICONS_DIR              "/icons"
+#define TRAY_ICON_NAME_NORMAL       "appindicator"
+#define TRAY_ICON_NAME_GRAY         "appindicator-gray"
 
 #define MENU_ITEM_DATA_ID           "id"
 #define MENU_ITEM_TIMEOUT_SEC       2                      // If a command is not processed within this value, the app will exit
@@ -325,7 +328,7 @@ static void updateTrayStatus(bool active)
     if(g_indicator == nullptr)
         return;
 
-    app_indicator_set_icon(g_indicator, getFullPath(active ? TRAY_ICON_FILE_NORMAL : TRAY_ICON_FILE_GRAY).c_str());
+    app_indicator_set_icon(g_indicator, active ? TRAY_ICON_NAME_NORMAL : TRAY_ICON_NAME_GRAY);
 }
 
 static void handleFifoCommandUI(const std::string &str)
@@ -458,11 +461,11 @@ static void runUI(int argc, char *argv[])
 {
     gtk_init(&argc, &argv);
 
-    std::string icon = getFullPath(TRAY_ICON_FILE_GRAY);
+    std::string iconsPath = getFullPath(TRAY_ICONS_DIR);
 
-    g_indicator = app_indicator_new("eddie-tray", icon.c_str(), APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
+    g_indicator = app_indicator_new_with_path("eddie-tray", TRAY_ICON_NAME_GRAY, APP_INDICATOR_CATEGORY_APPLICATION_STATUS, iconsPath.c_str());
     app_indicator_set_status(g_indicator, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_icon(g_indicator, icon.c_str());
+    app_indicator_set_icon(g_indicator, TRAY_ICON_NAME_GRAY);
 
     GtkWidget *menu = gtk_menu_new();
     

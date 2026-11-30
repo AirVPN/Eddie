@@ -41,6 +41,39 @@ namespace Eddie.Forms
 			return (Environment.OSVersion.VersionString.IndexOf("Windows", StringComparison.InvariantCulture) != -1);
 		}
 
+		// Mono on X11 builds these cursors from bitmaps scaled to the size returned by XQueryBestCursor.
+		// An X server without a hardware cursor can answer 0x0, then every Form constructor throws (SizeGrip uses SizeNWSE).
+		// Each cursor that cannot be created is replaced by the default one. Returns true if any was replaced.
+		public static bool EnsureUnixBitmapCursors()
+		{
+			if (IsUnix() == false)
+				return false;
+
+			bool replaced = false;
+			replaced |= EnsureUnixBitmapCursor("size_nwse", () => Cursors.SizeNWSE);
+			replaced |= EnsureUnixBitmapCursor("size_nesw", () => Cursors.SizeNESW);
+			replaced |= EnsureUnixBitmapCursor("hsplit", () => Cursors.HSplit);
+			replaced |= EnsureUnixBitmapCursor("vsplit", () => Cursors.VSplit);
+			return replaced;
+		}
+
+		private static bool EnsureUnixBitmapCursor(string fieldName, Func<Cursor> getter)
+		{
+			try
+			{
+				getter();
+				return false;
+			}
+			catch (Exception)
+			{
+				FieldInfo field = typeof(Cursors).GetField(fieldName, BindingFlags.NonPublic | BindingFlags.Static);
+				if ((field == null) || (field.FieldType != typeof(Cursor)))
+					return false;
+				field.SetValue(null, Cursors.Default);
+				return true;
+			}
+		}
+
 		public static Image GetResourceImage(string name)
 		{
 			// Accessing Properties.Resources.xxx is a lot cpu extensive, probably conversions every time. We cache image resources.

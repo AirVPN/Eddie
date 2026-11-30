@@ -44,6 +44,15 @@
 
 #define IPC_MAX_REPLY_SIZE (4 * 1024 * 1024)
 
+// Client session of the calling command thread, set by ThreadCommand; 0 on the main thread.
+static thread_local unsigned int t_session = 0;
+
+// False for a command thread of a client session that is no longer the current one.
+static bool SessionIsCurrent(unsigned int current)
+{
+	return ((t_session == 0) || (t_session == current));
+}
+
 // --------------------------
 // Engine
 // --------------------------
@@ -97,12 +106,12 @@ void IBase::MainDo(const std::string& commandId, const std::string& command, std
 
 				if (params.find("path") != params.end()) // 2.24.5
 				{
-					if (GetProcessPathCurrentDir() != params["path"])
+					if (GetClientDir() != params["path"])
 					{
 						// This occur for example if Eddie in installed and service active, but another portable is running.
 						// Basically this is not a problem, if ElevatedVersion above match.
 						// But Security Hashes Checks will fail.
-						LogLocal("Handshake rejected: path mismatch (elevated " + GetProcessPathCurrentDir() + ", client " + params["path"] + ")");
+						LogLocal("Handshake rejected: path mismatch (elevated " + GetClientDir() + ", client " + params["path"] + ")");
 						ThrowException("Path mismatch");
 					}
 				}
@@ -122,7 +131,21 @@ void IBase::MainDo(const std::string& commandId, const std::string& command, std
 		{
 			m_debug = ((params.find("_debug") != params.end()) && (params["_debug"] == "1"));
 
-			Do(commandId, command, params);
+			// Files handed over by the client for a connection (ClientFileCreate): deleted when the command that starts its
+			// process ends, whatever the outcome, and when one of them cannot be created.
+			const bool vpnStart = (((command == "openvpn") || (command == "hummingbird")) && (params["action"] == "start"));
+			try
+			{
+				Do(commandId, command, params);
+			}
+			catch (...)
+			{
+				if ((vpnStart) || (command == "openvpn-file"))
+					ClientFilesDelete(params["id"]);
+				throw;
+			}
+			if (vpnStart)
+				ClientFilesDelete(params["id"]);
 		}
 	}
 	catch (std::exception& ex)
@@ -239,14 +262,16 @@ void IBase::EndCommand(const std::string& commandId)
 
 void IBase::SendMessage(const std::string& message)
 {
-	if (m_clientConnected == false)
+	// Never throws: a failed write means the client is gone, it is marked disconnected and later messages are dropped.
+	// A command thread of a previous client session never writes to the current client.
+	if ((m_clientConnected == false) || (SessionIsCurrent(m_session) == false))
 		return;
 
 	std::string sendBuffer = message + "\n";
 
 	m_mutex_inout.lock();
 
-	if (m_clientConnected == false)
+	if ((m_clientConnected == false) || (SessionIsCurrent(m_session) == false))
 	{
 		m_mutex_inout.unlock();
 		return;
@@ -263,12 +288,13 @@ void IBase::SendMessage(const std::string& message)
 
 	int nWrite = TransportWrite(sendBuffer.c_str(), (int)sendBuffer.length());
 
+	if (nWrite < 0)
+		m_clientConnected = false;
+
 	m_mutex_inout.unlock();
 
 	if (nWrite < 0)
-	{
-		ThrowException("Error writing to socket");
-	}
+		LogLocal("Error writing to the client, client marked disconnected");
 }
 
 // --------------------------
@@ -294,7 +320,7 @@ int IBase::Main()
 			else
 			{
 				LogLocal("Service install fail.");
-				return 1;
+				return m_serviceInstallExitCode;
 			}
 		}
 		else if (m_cmdline["service"] == "uninstall-full") // Full uninstall request
@@ -340,7 +366,7 @@ int IBase::Main()
 		ServiceReinstall();
 
 		// Update Security Info
-		if ((IntegrityCheckUpdate("spot") == false) && (CanUseDirectPath(GetProcessPathCurrent()) == false))
+		if ((IntegrityCheckUpdate("spot") == false) && (CanRunInPlace() == false))
 		{
 			// In a writable layout the client gate compares this snapshot against the current
 			// directory hashes: without it every client would be rejected as tampered.
@@ -386,7 +412,6 @@ int IBase::Main()
 		if (IsStopRequested())
 			break;
 
-		m_keypair.clear();
 		m_session_key = "";
 		m_clientConnected = false;
 		char* buffer = (char*)malloc(NETBUFSIZE);
@@ -399,7 +424,12 @@ int IBase::Main()
 		{
 			if (TransportAccept())
 			{
+				// New session under m_mutex_inout: a thread of the previous session inside SendMessage cannot
+				// pass its checks once the new client can be written to.
+				m_mutex_inout.lock();
+				m_session++;
 				m_clientConnected = true;
+				m_mutex_inout.unlock();
 
 				// Check allowed
 				if(true)
@@ -412,6 +442,21 @@ int IBase::Main()
 					std::string clientProcessPath = GetProcessPathOfId(clientProcessId);
 					if (clientProcessPath == "")
 						ThrowException("Client not allowed: Cannot detect client process path");
+
+					// Service mode: only a user that has passed a spot elevation (registered below), or the super
+					// user, may use the service. Any other user is refused here and its client falls back to spot.
+					std::string clientUserId = TransportGetClientUserId();
+					if (GetLaunchMode() == "service")
+					{
+						if (clientUserId == "")
+							ThrowException("Client not allowed: Cannot detect client user");
+
+						if (ServiceUserIsAllowed(clientUserId) == false)
+						{
+							LogLocal("Client rejected, user not authorized for the service: " + clientUserId);
+							ThrowException("Client not allowed: user not authorized for the service");
+						}
+					}
 
 					// Spot mode: the one-time elevation is bound to the client instance that launched it.
 					// The expected client PID is passed at launch (spot_client_pid) and compared against the
@@ -439,11 +484,17 @@ int IBase::Main()
 						}
 					}
 #endif
+
+					// Spot mode: this client was started by a user and has passed an administrator elevation.
+					if ((GetLaunchMode() == "spot") && (clientUserId != ""))
+						ServiceUserAllow(clientUserId);
 				}
 
 				ReplyPID(GetCurrentProcessId());
 
 				LogRemote("Privileged tools run from: " + (m_stagingDir == "" ? "install directory (secure, no staging)" : "staging directory " + m_stagingDir));
+				if ((m_stagingDir != "") && (CanUseDirectPath(GetProcessPathCurrent())))
+					LogRemote("Install directory not used in place: " + CheckInPlaceIssues(GetProcessPathCurrent()));
 				LogRemote("Runtime directory: " + (m_runtimeDir == "" ? "not available" : m_runtimeDir));
 
 				//char buffer[NETBUFSIZE];
@@ -553,7 +604,7 @@ int IBase::Main()
 								if (logDebug)
 									LogDebug("Command:" + command);
 
-								std::thread t = std::thread(ThreadCommand, this, id, command, params);
+								std::thread t = std::thread(ThreadCommand, this, id, command, params, (unsigned int)m_session);
 								t.detach();
 							}
 						}
@@ -570,37 +621,33 @@ int IBase::Main()
 			LogFatal(std::string("Unknown exception"));
 		}
 
-		// Try to close pending VPN, new in 2.23
-		// For example if UI is terminated.		
-		{			
-			for (std::map<std::string, std::string>::iterator it = m_keypair.begin(); it != m_keypair.end(); ++it)
-			{
-				std::string k = it->first;
-				std::string v = it->second;
-
-				if (StringStartsWith(k, "openvpn_pid_"))
-				{
-					pid_t pid = atoi(v.c_str());
-					KillProcess("sigint", pid);
-				}
-
-				if (StringStartsWith(k, "hummingbird_pid_"))
-				{
-					pid_t pid = atoi(v.c_str());
-					KillProcess("sigint", pid);
-				}				
-
-				if (StringStartsWith(k, "wireguard_stop_"))
-				{
-					m_keypair[k] = "stop"; // WIP
-				}
-			}
-		}
-
 		LogDebug("Client soft disconnected");
 
-		TransportClientClose();
+		// Marked disconnected before the transport is closed: command threads drop their replies instead of writing on it.
+		// The close waits under m_mutex_inout for a reply already being written by SendMessage.
 		m_clientConnected = false;
+		m_mutex_inout.lock();
+		TransportClientClose();
+		m_mutex_inout.unlock();
+
+		// OpenVPN / Hummingbird processes still running (for example the UI was terminated) are stopped. Taken after
+		// m_clientConnected is cleared: a process registered later is stopped by its own thread (ProcessRegister).
+		std::vector<pid_t> processes = ProcessUnregisterAll();
+		for (std::vector<pid_t>::const_iterator it = processes.begin(); it != processes.end(); ++it)
+			KillProcess("sigint", *it);
+
+		// WireGuard tunnels run in their own command threads: stop them and wait until each one has
+		// removed its interface, before accepting another client or exiting (spot mode).
+		if (WireGuardStopAll(10000) == false)
+			LogLocal("WireGuard tunnel still running 10 seconds after the client disconnected");
+
+		// Files handed over by this client: the next client must not be able to name them.
+		ClientFilesDeleteAll();
+
+		// The ping engine of the session stops within about a second once the client is marked disconnected.
+		{
+			std::lock_guard<std::mutex> pingEngineEnded(m_pingEngineMutex);
+		}
 
 		free(buffer);
 
@@ -651,6 +698,10 @@ void IBase::Do(const std::string& commandId, const std::string& command, std::ma
 	}
 	else if (command == "ping-engine")
 	{
+		// One engine at a time: the engine of a new client session waits until the previous one has stopped.
+		// It runs until its client disconnects or another session starts.
+		std::lock_guard<std::mutex> lock(m_pingEngineMutex);
+
 		m_pinger.m_pBase = this;
 		m_pinger.m_commandId = commandId;
 		m_pinger.Start();
@@ -666,68 +717,17 @@ void IBase::Do(const std::string& commandId, const std::string& command, std::ma
 
 			if (IsStopRequested())
 				break;
+
+			if ((m_clientConnected == false) || (SessionIsCurrent(m_session) == false))
+				break;
 		}
 
 		m_pinger.Stop();
 	}
-	else if (command == "tor-get-info")
+	else if (command == "openvpn-file")
 	{
-		// Eddie need to talk with Tor Control to ask for new circuits or obtain guard IPs.
-		std::string processName;
-		std::string processPath;
-		std::string username;
-		std::string cookieFoundPath;
-		std::string cookiePasswordHex;
-
-		if (params.find("name") != params.end())
-			processName = params["name"];
-
-		if (params.find("path") != params.end())
-			processPath = params["path"];
-
-		if (params.find("username") != params.end())
-			username = params["username"];
-
-		if (FsFileExists(processPath) == false)
-			processPath = "";
-
-		if (processPath == "")
-		{
-			pid_t id = GetProcessIdOfName(processName);
-			if (id != 0)
-				processPath = GetProcessPathOfId(id);
-		}
-
-		if (processPath == "") // Alternative name, TorBrowser under macOS
-		{
-			pid_t id = GetProcessIdOfName(processName + ".real");
-			if (id != 0)
-				processPath = GetProcessPathOfId(id);
-		}
-
-		std::vector<std::string> paths;
-
-		AddTorCookiePaths(processPath, username, paths);
-
-		for (std::vector<std::string>::const_iterator i = paths.begin(); i != paths.end(); ++i)
-		{
-			std::string path = *i;
-			if (FsFileExists(path))
-			{
-				std::vector<char> chars = FsFileReadBytes(path);
-				if (chars.size() > 0)
-				{
-					cookieFoundPath = path;
-					cookiePasswordHex = StringHexEncode(chars);
-					break;
-				}
-			}
-		}
-
-		ReplyCommand(commandId, "Name:" + processName);
-		ReplyCommand(commandId, "Path:" + processPath);
-		ReplyCommand(commandId, "CookiePath:" + cookieFoundPath);
-		ReplyCommand(commandId, "CookiePasswordHex:" + cookiePasswordHex);
+		// 'content': the bytes of the file, base64.
+		ReplyCommand(commandId, ClientFileCreate(params["id"], base64_decode(params["content"])));
 	}
 	else
 	{
@@ -792,14 +792,15 @@ bool IBase::FullUninstall()
 
 bool IBase::IntegrityCheckUpdate(const std::string mode)
 {
-	// When Elevated launched as spot (manual accept of elevation) or when installed as service,
-	// compute a list of hashes of important/executable/libraries of the App/Elevated directory.
-	// This ensure:
-	// - In service mode, Elevation App is not executed by Elevation Launcher if not match the binaries present when service was installed (avoid also DLL-Injection), for portable editions.
-	// - Any executable or library launched or loaded by Elevation must be root-only access. If executable is in app directory, the entire hashes list must match (avoid DLL-Injection and check integrity computed when root elevation was asked).
-	//   This check is performed to ensure for example the service registration of a portable edition, launch, and AFTER a .dll is placed for DLL-Injection (also for example about a third-party executable like tapctl.exe).
+	// List of hashes of the executables and libraries of the folder of the helper, stored when the helper is
+	// started as spot (after an administrator elevation) and when the service is installed.
+	// - Spot from a folder that is not root-only: the client gate compares it with the folder at every connection.
+	// - Service installed from a folder that is not root-only: the service runs a copy (ServiceDirPrepare) and
+	//   nothing from that folder; the client gate compares the list with the folder at every connection, to
+	//   notice that it was updated after the install.
+	// - Root-only folder: not compared.
 
-	return SystemWideDataSet("integrity_" + mode, IntegrityCheckBuild());
+	return SystemWideDataSet("integrity_" + mode, IntegrityCheckBuild(GetProcessPathCurrentDir()));
 }
 
 void IBase::IntegrityCheckClean(const std::string mode)
@@ -812,11 +813,10 @@ std::string IBase::IntegrityCheckRead(const std::string mode)
 	return SystemWideDataGet("integrity_" + mode, "");
 }
 
-std::string IBase::IntegrityCheckBuild()
+std::string IBase::IntegrityCheckBuild(const std::string& dir)
 {
-	std::string elevatedPath = GetProcessPathCurrent();
 	std::string output;
-	std::string checkPath = FsFileGetDirectory(elevatedPath);
+	std::string checkPath = dir;
 	std::vector<std::string> files = FsFilesInPath(checkPath);
 	std::sort(files.begin(), files.end());
 	for (std::vector<std::string>::const_iterator i = files.begin(); i != files.end(); ++i)
@@ -851,7 +851,7 @@ bool IBase::IntegrityCheckFileKnown(const std::string& path, std::string* denyRe
 		return false;
 	}
 
-	if (FsFileGetDirectory(path) != FsFileGetDirectory(GetProcessPathCurrent()))
+	if (FsFileGetDirectory(path) != GetClientDir())
 	{
 		// Not Elevated Path
 		if (denyReason != NULL) *denyReason = "client not in elevated directory";
@@ -860,8 +860,17 @@ bool IBase::IntegrityCheckFileKnown(const std::string& path, std::string* denyRe
 
 	// Secure install (root-only file + dir): the co-located client cannot have been planted or
 	// swapped by an unprivileged user, so the full-directory SHA256 recompute adds nothing. Skip it.
-	if (CanUseDirectPath(GetProcessPathCurrent()))
+	if ((IsServiceCopy() == false) && (CanRunInPlace()))
 		return true;
+
+	// A service runs from a folder that can be used as it is, or is the copy made at the install. One registered
+	// on a folder that no longer qualifies refuses its clients: they fall back to spot, and the spot helper
+	// installs the service again, as a copy (ServiceReinstall).
+	if ((GetLaunchMode() == "service") && (IsServiceCopy() == false))
+	{
+		if (denyReason != NULL) *denyReason = "service not in a root-only folder";
+		return false;
+	}
 
 	std::string integrityKnown = IntegrityCheckRead(GetLaunchMode());
 	if (integrityKnown == "")
@@ -871,8 +880,11 @@ bool IBase::IntegrityCheckFileKnown(const std::string& path, std::string* denyRe
 	}
 
 	// Writable layout: recompute and compare the whole-directory hash against the stored snapshot
-	// to detect a swapped client binary or an injected library since startup/install.
-	std::string integrityComputed = IntegrityCheckBuild();
+	// to detect a swapped client binary or an injected library since startup/install. For the copy
+	// run by a service the folder is the one the service was installed from, and a difference means
+	// that it was updated after the install: the client falls back to spot, which installs the
+	// service again (ServiceReinstall).
+	std::string integrityComputed = IntegrityCheckBuild(GetClientDir());
 	if (integrityKnown != integrityComputed)
 	{
 		if (denyReason != NULL) *denyReason = "integrity snapshot mismatch";
@@ -880,6 +892,34 @@ bool IBase::IntegrityCheckFileKnown(const std::string& path, std::string* denyRe
 	}
 
 	return true;
+}
+
+std::string IBase::GetClientDir()
+{
+	if (IsServiceCopy())
+		return SystemWideDataGet("service_origin", "");
+
+	return GetProcessPathCurrentDir();
+}
+
+bool IBase::ServiceUserIsAllowed(const std::string& userId)
+{
+	if (IsSuperUserId(userId))
+		return true;
+
+	// The login name stored with the id must still be the name of that id: an id given to a new account after
+	// the authorized one was deleted is not allowed.
+	std::string stored = SystemWideDataGet("service_user_" + userId, "");
+	return ((stored != "") && (stored == "allowed:" + GetUserNameOfId(userId)));
+}
+
+void IBase::ServiceUserAllow(const std::string& userId)
+{
+	if (ServiceUserIsAllowed(userId))
+		return;
+
+	if (SystemWideDataSet("service_user_" + userId, "allowed:" + GetUserNameOfId(userId)) == false)
+		LogLocal("Unable to store the service authorization of user " + userId);
 }
 
 // Executable security
@@ -907,6 +947,42 @@ bool IBase::CanUseDirectPath(const std::string& path)
 	return FsFileIsRootOnly(path) && FsDirectoryIsRootOnly(FsFileGetDirectory(path));
 }
 
+bool IBase::CanRunInPlace()
+{
+	std::string path = GetProcessPathCurrent();
+	if (CanUseDirectPath(path) == false)
+		return false;
+
+	// The copy run by a service: made by ServiceDirPrepare in a folder of the helper, checked there.
+	if (FsFileGetDirectory(path) == GetServiceDir())
+		return true;
+
+	return (CheckInPlaceIssues(path) == "");
+}
+
+bool IBase::IsBundledToolFileName(const std::string& file)
+{
+	// OS-agnostic: covers .exe, extensionless POSIX names, .so/.dylib/.dll and driver files alike.
+	if (StringStartsWith(file, "openvpn")) return true;
+	if (StringStartsWith(file, "hummingbird")) return true;
+	if (StringStartsWith(file, "wireguard")) return true;
+	if (StringStartsWith(file, "wg")) return true;
+	if (StringStartsWith(file, "amnezia")) return true;
+	if (StringStartsWith(file, "awg")) return true;
+	if (StringStartsWith(file, "tapctl")) return true;
+	if (StringStartsWith(file, "libssl")) return true;
+	if (StringStartsWith(file, "libpkcs11")) return true;
+	if (StringStartsWith(file, "liblzo")) return true;
+	if (StringStartsWith(file, "liblz4")) return true;
+	if (StringStartsWith(file, "libcrypto")) return true;
+	if (StringStartsWith(file, "libnl")) return true;
+	if (StringStartsWith(file, "libssp")) return true;
+	if (StringStartsWith(file, "libcap")) return true;
+	if (StringStartsWith(file, "ovpn-dco")) return true;
+	if (StringStartsWith(file, "tap0901")) return true;
+	return false;
+}
+
 bool IBase::StagingPrepare()
 {
 	// Per-launch-mode staging dir (.../stage/spot, .../stage/service): spot and service never share
@@ -921,7 +997,7 @@ bool IBase::StagingPrepare()
 	m_stagingDir = "";
 
 	// Secure install (root-only elevated directory): run privileged tools in place, no staging needed.
-	if (CanUseDirectPath(GetProcessPathCurrent()))
+	if (CanRunInPlace())
 		return true;
 
 	std::string srcDir = GetProcessPathCurrentDir();
@@ -940,27 +1016,7 @@ bool IBase::StagingPrepare()
 	{
 		const std::string& file = *i;
 
-		// Whitelist of privileged tools and their bundled libraries/drivers, matched by name prefix
-		// (OS-agnostic: covers .exe, extensionless POSIX names, .so/.dylib/.dll and driver files alike).
-		bool needCopy = false;
-		if (StringStartsWith(file, "openvpn")) needCopy = true;
-		if (StringStartsWith(file, "hummingbird")) needCopy = true;
-		if (StringStartsWith(file, "wireguard")) needCopy = true;
-		if (StringStartsWith(file, "wg")) needCopy = true;
-		if (StringStartsWith(file, "amnezia")) needCopy = true;
-		if (StringStartsWith(file, "awg")) needCopy = true;
-		if (StringStartsWith(file, "tapctl")) needCopy = true;
-		if (StringStartsWith(file, "libssl")) needCopy = true;
-		if (StringStartsWith(file, "libpkcs11")) needCopy = true;
-		if (StringStartsWith(file, "liblzo")) needCopy = true;
-		if (StringStartsWith(file, "liblz4")) needCopy = true;
-		if (StringStartsWith(file, "libcrypto")) needCopy = true;
-		if (StringStartsWith(file, "libnl")) needCopy = true;
-		if (StringStartsWith(file, "libssp")) needCopy = true;
-		if (StringStartsWith(file, "libcap")) needCopy = true;
-		if (StringStartsWith(file, "ovpn-dco")) needCopy = true;
-		if (StringStartsWith(file, "tap0901")) needCopy = true;
-		if (needCopy == false)
+		if (IsBundledToolFileName(file) == false)
 			continue;
 
 		std::string src = srcDir + FsPathSeparator + file;
@@ -1029,6 +1085,72 @@ std::string IBase::GetStagingDir()
 	return GetPrivilegedDataDir() + FsPathSeparator + "stage";
 }
 
+std::string IBase::GetServiceDir()
+{
+	return GetPrivilegedDataDir() + FsPathSeparator + "service";
+}
+
+std::string IBase::ServiceDirPrepare(const std::vector<std::string>& moreFiles)
+{
+	std::string serviceDir = GetServiceDir();
+	std::string srcDir = GetProcessPathCurrentDir();
+	std::string elevatedName = GetProcessPathCurrent().substr(srcDir.length() + 1);
+	std::string elevatedCopy = serviceDir + FsPathSeparator + elevatedName;
+
+	ServiceDirRemove();
+
+	FsDirectoryCreate(FsFileGetDirectory(serviceDir));
+	FsDirectoryCreate(serviceDir);
+	bool ok = FsDirectoryEnsureRootOnly(serviceDir);
+
+	if (ok)
+	{
+		std::vector<std::string> files = FsFilesInPath(srcDir);
+		for (std::vector<std::string>::const_iterator i = files.begin(); i != files.end(); ++i)
+		{
+			const std::string& file = *i;
+
+			if ((file != elevatedName) && (IsBundledToolFileName(file) == false) && (std::find(moreFiles.begin(), moreFiles.end(), file) == moreFiles.end()))
+				continue;
+
+			std::string dst = serviceDir + FsPathSeparator + file;
+			if (FsFileCopy(srcDir + FsPathSeparator + file, dst) == false)
+			{
+				ok = false;
+				break;
+			}
+			FsFileMakeRunnable(dst);
+		}
+	}
+
+	// The service runs the copy of the helper with the privileges of the system at every start.
+	if (ok)
+		ok = IsSecureServiceLocation(elevatedCopy);
+
+	if (ok)
+		ok = SystemWideDataSet("service_origin", srcDir);
+
+	if (ok == false)
+	{
+		LogLocal("Service install: unable to prepare " + serviceDir);
+		ServiceDirRemove();
+		return "";
+	}
+
+	return elevatedCopy;
+}
+
+void IBase::ServiceDirRemove()
+{
+	SystemWideDataDel("service_origin");
+	FsDirectoryDelete(GetServiceDir(), true);
+}
+
+bool IBase::IsServiceCopy()
+{
+	return ((GetLaunchMode() == "service") && (SystemWideDataGet("service_origin", "") != ""));
+}
+
 std::string IBase::GetRuntimeDir()
 {
 	return GetPrivilegedDataDir() + FsPathSeparator + "run" + FsPathSeparator + GetLaunchMode();
@@ -1046,7 +1168,7 @@ bool IBase::StatePrepare()
 	// Do not purge: persistent backups must survive elevated restarts while network lock is active.
 	m_stateDir = "";
 
-	FsDirectoryCreate(GetPrivilegedDataDir());
+	FsDirectoryCreate(FsFileGetDirectory(stateDir));
 	FsDirectoryCreate(stateDir);
 	if (FsDirectoryEnsureRootOnly(stateDir) == false)
 	{
@@ -1214,10 +1336,6 @@ std::string IBase::GetTempPath(const std::string& filename)
 	return FsGetTempPath() + FsPathSeparator + "eddie_tmp_" + filename;
 }
 
-void IBase::AddTorCookiePaths(const std::string& torPath, const std::string& username, std::vector<std::string>& result)
-{
-}
-
 // --------------------------
 // Utils filesystem
 // --------------------------
@@ -1302,7 +1420,17 @@ std::string IBase::FsLocateExecutable(const std::string& name, const bool throwE
 	if (throwException)
 	{
 		if (foundButNotAllowed != "")
-			ThrowException("Executable '" + name + "' not allowed: " + CheckExecutablePathPermissions(foundButNotAllowed));
+		{
+			std::string reason = foundButNotAllowed + ";";
+			std::string fileIssues = CheckExecutablePathPermissions(foundButNotAllowed);
+			if (fileIssues != "")
+				reason += " " + fileIssues;
+			std::string directory = FsFileGetDirectory(foundButNotAllowed);
+			std::string directoryIssues = CheckDirectoryRootOnlyIssues(directory);
+			if (directoryIssues != "")
+				reason += " directory " + directory + ": " + directoryIssues;
+			ThrowException("Executable '" + name + "' not allowed: " + reason);
+		}
 		else
 			ThrowException("Executable '" + name + "' not found");
 	}
@@ -1745,30 +1873,42 @@ std::map<std::string, std::string> IBase::ParseCommandLine(const std::vector<std
 	return result;
 }
 
-std::string IBase::ParseOpenVpnConfigDirective(const std::string& line)
+bool IBase::StringHasControlChars(const std::string& str)
 {
-	// Mirrors OpenVPN parse_line() and bypass_doubledash() (src/openvpn/options_parse.c): same
-	// handling of double quotes, single quotes, backslash escapes and of the leading '--', so that
-	// a directive name cannot be hidden from the caller by a spelling OpenVPN still resolves.
-	// Deliberately stricter than OpenVPN in three cases, all fail-closed: OpenVPN discards the
-	// whole line on a bad backslash or on an unterminated quote, here the token read so far is
-	// returned anyway; and the result is lowercased, while OpenVPN matches case-sensitively.
-	// Returns "" when the line carries no directive (empty, blank or comment).
+	// Any byte below 0x20 other than TAB, LF, VT, FF, CR, NUL included.
+	for (size_t i = 0; i < str.length(); i++)
+	{
+		const unsigned char c = static_cast<unsigned char>(str[i]);
+		if ((c < 0x20) && (isspace(c) == 0))
+			return true;
+	}
+	return false;
+}
+
+std::vector<std::string> IBase::ParseOpenVpnConfigLine(const std::string& line)
+{
+	// Mirrors OpenVPN parse_line() (src/openvpn/options_parse.c): same handling of double quotes,
+	// single quotes and backslash escapes, so that a token cannot be hidden from the caller by a
+	// spelling OpenVPN still resolves. Deliberately stricter than OpenVPN in two cases, both
+	// fail-closed: OpenVPN discards the whole line on a bad backslash or on an unterminated quote,
+	// here the tokens read so far are returned anyway.
+	// Returns no token when the line carries no directive (empty, blank or comment).
 	const int stateInitial = 0;
 	const int stateUnquoted = 1;
 	const int stateQuoted = 2;
 	const int stateSingleQuoted = 3;
 
+	std::vector<std::string> tokens;
+	std::string token;
 	int state = stateInitial;
 	bool backslash = false;
-	bool done = false;
-	std::string directive;
 
-	for (size_t i = 0; (i <= line.length()) && (done == false); i++)
+	for (size_t i = 0; i <= line.length(); i++)
 	{
 		const char in = (i < line.length()) ? line[i] : '\0';
 		const bool inIsSpace = ((in == '\0') || (isspace(static_cast<unsigned char>(in)) != 0));
 		char out = 0;
+		bool done = false;
 
 		if ((backslash == false) && (in == '\\') && (state != stateSingleQuoted))
 		{
@@ -1818,15 +1958,131 @@ std::string IBase::ParseOpenVpnConfigDirective(const std::string& line)
 
 		backslash = false;
 
+		if (done)
+		{
+			tokens.push_back(token);
+			token.clear();
+			state = stateInitial;
+		}
+
 		if (out != 0)
-			directive += out;
+			token += out;
 	}
 
-	// bypass_doubledash(): a single leading '--' is stripped, and only when something follows it
-	if ((directive.length() >= 3) && (directive.compare(0, 2, "--") == 0))
-		directive = directive.substr(2);
+	if (state != stateInitial)
+		tokens.push_back(token);
 
-	return StringToLower(directive);
+	return tokens;
+}
+
+std::string IBase::NormalizeOpenVpnDirectiveName(const std::string& token)
+{
+	// bypass_doubledash(): a single leading '--' is stripped, and only when something follows it.
+	// check_inline_file(): '<name>' opens an inline block of directive 'name'. Mapped here on any
+	// line, not only on a single-token one, and lowercased while OpenVPN matches case-sensitively:
+	// both fail-closed.
+	std::string name = token;
+
+	if ((name.length() >= 3) && (name.compare(0, 2, "--") == 0))
+		name = name.substr(2);
+
+	if ((name.length() >= 2) && (name[0] == '<') && (name[name.length() - 1] == '>'))
+		name = name.substr(1, name.length() - 2);
+
+	return StringToLower(name);
+}
+
+bool IBase::IsOpenVpnDirectiveRefused(const std::string& name)
+{
+	// External programs, plugins and config indirection. Scripts are also stopped by the
+	// '--script-security 1' the caller puts on the command line.
+	if (name == "script-security") return true;
+	if (name == "plugin") return true;
+	if (name == "up") return true;
+	if (name == "down") return true;
+	if (name == "client-connect") return true;
+	if (name == "client-disconnect") return true;
+	if (name == "client-crresponse") return true;
+	if (name == "learn-address") return true;
+	if (name == "auth-user-pass-verify") return true;
+	if (name == "tls-verify") return true;
+	if (name == "tls-crypt-v2-verify") return true;
+	if (name == "ipchange") return true;
+	if (name == "iproute") return true;
+	if (name == "route-up") return true;
+	if (name == "route-pre-down") return true;
+	if (name == "dns-updown") return true;
+	if (name == "config") return true;
+	if (name == "include") return true;
+
+	// Move the directory the commands OpenVPN runs itself (route, ifconfig, netsh, ...) are taken
+	// from: those run at any script-security level, with the privileges of the helper.
+	if (name == "win-sys") return true;
+	if (name == "chroot") return true;
+	if (name == "cd") return true;
+
+	// Writing to a file with the privileges of the helper (e.g. 'log /etc/passwd').
+	if (name == "log") return true;
+	if (name == "log-append") return true;
+	if (name == "status") return true;
+	if (name == "status-version") return true;
+	if (name == "writepid") return true;
+	if (name == "tmp-dir") return true;
+	if (name == "ifconfig-pool-persist") return true;
+	if (name == "genkey") return true;
+	if (name == "replay-persist") return true;
+	if (name == "tls-export-cert") return true;
+	if (name == "port-share") return true;
+
+	// Directories read with the privileges of the helper: the client can hand over a file
+	// (ClientFileCreate), not a directory.
+	if (name == "capath") return true;
+	if (name == "client-config-dir") return true;
+
+	// Loading an external module inside the privileged process.
+	if (name == "pkcs11-providers") return true;
+	if (name == "show-pkcs11-ids") return true;
+	if (name == "engine") return true;
+	if (name == "providers") return true;
+
+	// Devices and process control: persistent or deleted tun devices, TAP access for non-admins,
+	// detaching from the helper, SELinux context, service pipe handle.
+	if (name == "mktun") return true;
+	if (name == "rmtun") return true;
+	if (name == "allow-nonadmin") return true;
+	if (name == "daemon") return true;
+	if (name == "setcon") return true;
+	if (name == "msg-channel") return true;
+
+	// Server mode: a privileged OpenVPN listening for peers. 'mode server' is refused by CheckValidOpenVpnConfigContent.
+	if (name == "server") return true;
+	if (name == "server-ipv6") return true;
+	if (name == "server-bridge") return true;
+	if (name == "tls-server") return true;
+
+	// The management interface is a control channel on the privileged process: signals, state
+	// and cached passwords become reachable by whoever can open its socket or pipe. Matched by
+	// prefix to cover the whole family, no other directive name starts with 'management'.
+	if (StringStartsWith(name, "management")) return true;
+
+	return false;
+}
+
+bool IBase::IsOpenVpnSetenvNameAllowed(const std::string& name)
+{
+	// Peer info sent to the server, and the names OpenVPN interprets itself. Any other name ends
+	// up in the environment of the commands OpenVPN runs (LD_PRELOAD, PATH, ...).
+	if (StringStartsWith(name, "IV_")) return true;
+	if (StringStartsWith(name, "UV_")) return true;
+	if (name == "REMOTE_RANDOM_HOSTNAME") return true;
+	if (name == "PUSH_PEER_INFO") return true;
+	if (name == "SERVER_POLL_TIMEOUT") return true;
+	if (name == "FORWARD_COMPATIBLE") return true;
+
+	// Read by the OpenVPN 3 library (Hummingbird): 0 means the profile needs no client certificate.
+	if (name == "CLIENT_CERT") return true;
+
+	return false;
 }
 
 std::string IBase::CheckValidOpenVpnConfigFile(const std::string& path)
@@ -1837,66 +2093,91 @@ std::string IBase::CheckValidOpenVpnConfigFile(const std::string& path)
 	return CheckValidOpenVpnConfigContent(FsFileReadText(path));
 }
 
-std::string IBase::CheckValidOpenVpnConfigContent(const std::string& body)
+std::string IBase::CheckValidOpenVpnConfigContent(const std::string& body, const std::vector<std::string>& clientFiles)
 {
-	std::vector<std::string> lines = StringToVector(body, '\n');
-	for (std::vector<std::string>::const_iterator i = lines.begin(); i != lines.end(); ++i)
+	// OpenVPN reads the file with fgets(): a NUL ends the line for its parser but not the read,
+	// and on Windows (text mode) Ctrl-Z ends the file. Both make OpenVPN see other lines than
+	// this check.
+	if (StringHasControlChars(body))
+		return "control character not allowed";
+
+	// Inside an inline block OpenVPN reads a line in pieces of 255 bytes (read_inline_file), and
+	// a piece starting with the closing tag makes the rest of the same line a new directive.
+	// Elsewhere it already stops on a line of 255 bytes or more.
+	const size_t maxLineLength = 254;
+
+	size_t lineStart = 0;
+	while (lineStart <= body.length())
 	{
+		size_t lineEnd = body.find('\n', lineStart);
+		if (lineEnd == std::string::npos)
+			lineEnd = body.length();
+
+		std::string line = body.substr(lineStart, lineEnd - lineStart);
+		lineStart = lineEnd + 1;
+
+		if (line.length() > maxLineLength)
+			return "line longer than " + std::to_string(maxLineLength) + " characters";
+
+		// UTF-8 BOM, skipped by OpenVPN on the first line.
+		if (line.compare(0, 3, "\xEF\xBB\xBF") == 0)
+			line = line.substr(3);
+
 		// Matching the raw line would let '--up', '"up"' or 'up' with a TAB through, because
 		// OpenVPN resolves them all to the same directive: extract the name the way it does.
 		// Inline blocks (<ca>...</ca>) are intentionally not tracked, their lines are checked
 		// like any other: that can only refuse more, never less.
-		const std::string directive = ParseOpenVpnConfigDirective(*i);
-
-		if (directive == "")
+		const std::vector<std::string> tokens = ParseOpenVpnConfigLine(line);
+		if (tokens.empty())
 			continue;
 
-		bool lineAllowed = true;
+		// 'setenv opt X ...' makes OpenVPN process 'X ...' as a directive of its own.
+		size_t first = 0;
+		std::string directive = NormalizeOpenVpnDirectiveName(tokens[0]);
+		while ((directive == "setenv") && (tokens.size() > first + 2) && (StringToLower(tokens[first + 1]) == "opt"))
+		{
+			first += 2;
+			directive = NormalizeOpenVpnDirectiveName(tokens[first]);
+		}
 
-		// The below list directive can be incompleted with newest OpenVPN version, 
-		// but any new dangerous directive is expected to be blocked by script-security,
-		// enforced on the OpenVPN command line by the caller.
-		// But this validation is only for additional security, Eddie already parse and prune with a better parser the config
-		if (directive == "script-security") lineAllowed = false;
-		if (directive == "plugin") lineAllowed = false;
-		if (directive == "up") lineAllowed = false;
-		if (directive == "down") lineAllowed = false;
-		if (directive == "client-connect") lineAllowed = false;
-		if (directive == "client-disconnect") lineAllowed = false;
-		if (directive == "learn-address") lineAllowed = false;
-		if (directive == "auth-user-pass-verify") lineAllowed = false;
-		if (directive == "tls-verify") lineAllowed = false;
-		if (directive == "ipchange") lineAllowed = false;
-		if (directive == "iproute") lineAllowed = false;
-		if (directive == "route-up") lineAllowed = false;
-		if (directive == "route-pre-down") lineAllowed = false;
-		if (directive == "config") lineAllowed = false;
-		if (directive == "include") lineAllowed = false;
-
-		// File-writing directives: running as root these let an attacker clobber any
-		// root-owned file with process output (e.g. 'log /etc/passwd'). Eddie captures
-		// stdout/stderr itself and never relies on these, so they can be safely refused.
-		if (directive == "log") lineAllowed = false;
-		if (directive == "log-append") lineAllowed = false;
-		if (directive == "status") lineAllowed = false;
-		if (directive == "status-version") lineAllowed = false;
-		if (directive == "writepid") lineAllowed = false;
-		if (directive == "tmp-dir") lineAllowed = false;
-		if (directive == "ifconfig-pool-persist") lineAllowed = false;
-
-		// Directives that load an external module inside the privileged process, same class as
-		// 'plugin' and equally out of reach of script-security: the module runs with full
-		// privileges. Refused wholesale, no supported feature emits them.
-		if (directive == "pkcs11-providers") lineAllowed = false;
-		if (directive == "engine") lineAllowed = false;
-
-		// The management interface is a control channel on the privileged process: signals, state
-		// and cached passwords become reachable by whoever can open its socket or pipe. Matched by
-		// prefix to cover the whole family, no other directive name starts with 'management'.
-		if (StringStartsWith(directive, "management")) lineAllowed = false;
-
-		if (lineAllowed == false)
+		if (IsOpenVpnDirectiveRefused(directive))
 			return "directive '" + directive + "' not allowed";
+
+		// 'mode p2p' is the default and stays allowed.
+		if ((directive == "mode") && (tokens.size() > first + 1) && (StringToLower(tokens[first + 1]) == "server"))
+			return "directive 'mode server' not allowed";
+
+		if (directive == "setenv")
+		{
+			const std::string name = (tokens.size() > first + 1) ? tokens[first + 1] : "";
+			if (IsOpenVpnSetenvNameAllowed(name) == false)
+				return "setenv '" + name + "' not allowed";
+		}
+
+		// Directives that read a file. OpenVPN opens it with the privileges of the helper: it sends the first
+		// lines of a credentials file to the server or to the proxy named by the same configuration, and it
+		// logs in with a private key the client cannot read. Only a file written by this helper for the client
+		// may be named (ClientFileCreate), also where OpenVPN accepts a URI ('cert', 'key'); 'http-proxy' also
+		// accepts the two keywords that are not a file. OpenVPN compares them case-sensitively.
+		size_t fileArg = 0;
+		if ((directive == "auth-user-pass") || (directive == "http-proxy-user-pass") || (directive == "askpass") ||
+			(directive == "ca") || (directive == "cert") || (directive == "key") || (directive == "extra-certs") ||
+			(directive == "dh") || (directive == "pkcs12") || (directive == "crl-verify") ||
+			(directive == "tls-auth") || (directive == "tls-crypt") || (directive == "tls-crypt-v2") ||
+			(directive == "secret") || (directive == "auth-gen-token-secret"))
+			fileArg = first + 1;
+		else if ((directive == "http-proxy") || (directive == "socks-proxy"))
+			fileArg = first + 3;
+
+		if ((fileArg != 0) && (tokens.size() > fileArg))
+		{
+			const std::string& file = tokens[fileArg];
+			bool allowed = (std::find(clientFiles.begin(), clientFiles.end(), file) != clientFiles.end());
+			if ((directive == "http-proxy") && ((file == "auto") || (file == "auto-nct")))
+				allowed = true;
+			if (allowed == false)
+				return "directive '" + directive + "' with a file not written by the helper";
+		}
 	}
 
 	return "";
@@ -1909,6 +2190,10 @@ std::string IBase::CheckValidHummingbirdConfigFile(const std::string& path)
 
 std::string IBase::CheckValidWireGuardConfig(const std::string& config)
 {
+	// StringToVector() stops at the first NUL: the lines after it would never be checked.
+	if (StringHasControlChars(config))
+		return "control character not allowed";
+
 	std::vector<std::string> lines = StringToVector(config, '\n');
 	for (std::vector<std::string>::const_iterator i = lines.begin(); i != lines.end(); ++i)
 	{
@@ -1966,6 +2251,186 @@ bool IBase::PidManaged(pid_t pid)
 		return true;
 	else
 		return false;
+}
+
+bool IBase::ProcessRegister(const std::string& key, pid_t pid)
+{
+	std::lock_guard<std::mutex> lock(m_keypairMutex);
+	// The main loop clears m_clientConnected before it takes the registered processes: a process started
+	// after that point, or by a thread of a previous client session, would never be stopped.
+	if ((m_clientConnected == false) || (SessionIsCurrent(m_session) == false))
+		return false;
+	m_keypair[key] = std::to_string(pid);
+	return true;
+}
+
+pid_t IBase::ProcessFind(const std::string& key)
+{
+	std::lock_guard<std::mutex> lock(m_keypairMutex);
+	std::map<std::string, std::string>::const_iterator it = m_keypair.find(key);
+	if (it == m_keypair.end())
+		return 0;
+	return (pid_t)atoi(it->second.c_str());
+}
+
+void IBase::ProcessUnregister(const std::string& key)
+{
+	std::lock_guard<std::mutex> lock(m_keypairMutex);
+	m_keypair.erase(key);
+}
+
+std::vector<pid_t> IBase::ProcessUnregisterAll()
+{
+	std::lock_guard<std::mutex> lock(m_keypairMutex);
+	std::vector<pid_t> pids;
+	for (std::map<std::string, std::string>::const_iterator it = m_keypair.begin(); it != m_keypair.end(); ++it)
+		pids.push_back((pid_t)atoi(it->second.c_str()));
+	m_keypair.clear();
+	return pids;
+}
+
+std::string IBase::ClientFileCreate(const std::string& id, const std::string& content)
+{
+	// Any bytes: a PKCS#12 file is binary. The limit keeps the command that carries the content, in base64
+	// twice, within NETBUFSIZE.
+	if ((content.empty()) || (content.length() > 262144))
+		ThrowException("File not valid");
+
+	std::lock_guard<std::mutex> lock(m_clientFilesMutex);
+
+	// The main loop deletes the files after it clears m_clientConnected: a file created after that point, or by
+	// a thread of a previous client session, would stay for the next client.
+	if ((m_clientConnected == false) || (SessionIsCurrent(m_session) == false))
+		ThrowException("Client disconnected");
+
+	size_t count = 0;
+	for (std::map<std::string, std::vector<std::string>>::const_iterator it = m_clientFiles.begin(); it != m_clientFiles.end(); ++it)
+		count += it->second.size();
+	if (count >= 64)
+		ThrowException("Too many files");
+
+	EnsureRuntimeDirReady();
+
+	std::string path = m_runtimeDir + FsPathSeparator + "clientfile_" + StringEnsureFileName(id) + "_" + std::to_string(++m_clientFilesCounter) + ".dat";
+
+	// Written byte for byte: these are the bytes OpenVPN would have read from the file of the client.
+	FsFileDelete(path);
+	std::ofstream f(path, std::ios::binary);
+	if (f)
+	{
+		f.write(content.data(), content.size());
+		f.close();
+	}
+	if (!f)
+	{
+		FsFileDelete(path);
+		ThrowException("Unable to write file");
+	}
+	FsFileEnsureRootOnly(path);
+
+	m_clientFiles[id].push_back(path);
+	return path;
+}
+
+std::vector<std::string> IBase::ClientFilesList(const std::string& id)
+{
+	std::lock_guard<std::mutex> lock(m_clientFilesMutex);
+	std::map<std::string, std::vector<std::string>>::const_iterator it = m_clientFiles.find(id);
+	if (it == m_clientFiles.end())
+		return std::vector<std::string>();
+	return it->second;
+}
+
+void IBase::ClientFilesDelete(const std::string& id)
+{
+	std::lock_guard<std::mutex> lock(m_clientFilesMutex);
+	std::map<std::string, std::vector<std::string>>::iterator it = m_clientFiles.find(id);
+	if (it == m_clientFiles.end())
+		return;
+	for (std::vector<std::string>::const_iterator iFile = it->second.begin(); iFile != it->second.end(); ++iFile)
+		FsFileDelete(*iFile);
+	m_clientFiles.erase(it);
+}
+
+void IBase::ClientFilesDeleteAll()
+{
+	std::lock_guard<std::mutex> lock(m_clientFilesMutex);
+	for (std::map<std::string, std::vector<std::string>>::const_iterator it = m_clientFiles.begin(); it != m_clientFiles.end(); ++it)
+	{
+		for (std::vector<std::string>::const_iterator iFile = it->second.begin(); iFile != it->second.end(); ++iFile)
+			FsFileDelete(*iFile);
+	}
+	m_clientFiles.clear();
+}
+
+bool IBase::WireGuardSessionStart(const std::string& id)
+{
+	std::lock_guard<std::mutex> lock(m_wireguardMutex);
+	// A second session with the id of a running one would be untracked once the first one ends: refused.
+	if (m_wireguardRunning.find(id) != m_wireguardRunning.end())
+		return false;
+	m_wireguardRunning.insert(id);
+	// A start command whose client disconnected before this point (after WireGuardStopAll ran), or of a previous
+	// client session, stops at once.
+	if ((m_clientConnected == false) || (SessionIsCurrent(m_session) == false))
+		m_wireguardStopRequests.insert(id);
+	return true;
+}
+
+void IBase::WireGuardSessionEnd(const std::string& id)
+{
+	std::lock_guard<std::mutex> lock(m_wireguardMutex);
+	m_wireguardRunning.erase(id);
+	m_wireguardStopRequests.erase(id);
+}
+
+void IBase::WireGuardStopRequest(const std::string& id)
+{
+	std::lock_guard<std::mutex> lock(m_wireguardMutex);
+	m_wireguardStopRequests.insert(id);
+}
+
+bool IBase::WireGuardIsStopRequested(const std::string& id)
+{
+	std::lock_guard<std::mutex> lock(m_wireguardMutex);
+	return (m_wireguardStopRequests.find(id) != m_wireguardStopRequests.end());
+}
+
+bool IBase::WireGuardStopAll(int timeoutMs)
+{
+	// Called with no client connected: no stop request can arrive meanwhile, and a session that registers
+	// late gets its stop request in WireGuardSessionStart. Once no session runs, any stop request left is stale.
+	{
+		std::lock_guard<std::mutex> lock(m_wireguardMutex);
+		if (m_wireguardRunning.empty())
+		{
+			m_wireguardStopRequests.clear();
+			return true;
+		}
+		for (std::set<std::string>::const_iterator it = m_wireguardRunning.begin(); it != m_wireguardRunning.end(); ++it)
+			m_wireguardStopRequests.insert(*it);
+	}
+
+	for (int waited = 0; waited < timeoutMs; waited += 100)
+	{
+		{
+			std::lock_guard<std::mutex> lock(m_wireguardMutex);
+			if (m_wireguardRunning.empty())
+			{
+				m_wireguardStopRequests.clear();
+				return true;
+			}
+		}
+		Sleep(100);
+	}
+
+	std::lock_guard<std::mutex> lock(m_wireguardMutex);
+	if (m_wireguardRunning.empty())
+	{
+		m_wireguardStopRequests.clear();
+		return true;
+	}
+	return false;
 }
 
 // --------------------------
@@ -2026,7 +2491,17 @@ void Pinger::OnResponse(const uint16_t& id, const int& result)
 // Outside class
 // --------------------------
 
-void ThreadCommand(IBase* impl, const std::string id, const std::string command, std::map<std::string, std::string> params)
+void ThreadCommand(IBase* impl, const std::string id, const std::string command, std::map<std::string, std::string> params, unsigned int session)
 {
-	impl->MainDo(id, command, params);
+	t_session = session;
+
+	// An exception leaving a detached thread calls std::terminate: none may escape.
+	try
+	{
+		impl->MainDo(id, command, params);
+	}
+	catch (...)
+	{
+		std::cout << "Unexpected exception in command thread" << std::endl;
+	}
 }

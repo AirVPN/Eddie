@@ -263,10 +263,6 @@ namespace Eddie.Core
 			{
 				name = "";
 			}
-			else if (name == "windows.disable_driver_upgrade") // Removed in 2.26.0
-			{
-				name = "";
-			}
 			else if (name == "windows.wfp.enable") // Removed in 2.26.0
 			{
 				name = "";

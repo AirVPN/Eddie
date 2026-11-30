@@ -49,6 +49,12 @@ std::string StringToLower(const std::string& s)
 	return result;
 }
 
+bool StringStartsWith(const std::string& s, const std::string& f)
+{
+	size_t pos = s.find(f);
+	return (pos == 0);
+}
+
 bool StringEndsWith(const std::string& s, const std::string& f)
 {
 	return(s.size() >= f.size() && s.compare(s.size() - f.size(), f.size(), f) == 0);
@@ -100,13 +106,17 @@ std::vector<std::string> FsFilesInPath(const std::string& path)
 std::string FsFileSHA256Sum(const std::string& path)
 {
 	std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+	if (!ifs)
+		return "";
 	std::ifstream::pos_type pos = ifs.tellg();
+	if (pos < 0)
+		return "";
 
-	std::vector<char> buf((const unsigned int)pos);
+	std::vector<char> buf(static_cast<size_t>(pos));
 
 	ifs.seekg(0, std::ios::beg);
-	if (pos > 0)
-		ifs.read(&buf[0], pos);
+	if ((pos > 0) && (!ifs.read(&buf[0], pos)))
+		return "";
 
 	sha256_context ctx;
 	sha256_starts(&ctx);
@@ -221,6 +231,8 @@ std::string IntegrityCheckBuild(const std::string elevatedPath)
 			ext = StringToLower(file.substr(extPos + 1));
 
 		bool include = ((FsFileIsExecutable(filePathFull)) || (StringEndsWith(file, ".dll")) || (StringEndsWith(file, ".dylib")) || (StringEndsWith(file, ".so")) || (StringContain(file, ".so.")));
+
+		if (StringStartsWith(file, "System.")) include = false; // Hack, dotnet7, avoid a lots of intermediary files
 
 		if (include)
 		{

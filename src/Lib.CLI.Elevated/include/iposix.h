@@ -24,10 +24,10 @@ protected:
 
 	virtual void Idle();
 	virtual void Do(const std::string& id, const std::string& command, std::map<std::string, std::string>& params);
-
-	// Virtual
-protected:
-	virtual void AddTorCookiePaths(const std::string& torPath, const std::string& username, std::vector<std::string>& result);
+	virtual bool IsStopRequested();
+	// SIGTERM handler (service stop or restart, shutdown, the self-stop of Idle): the main loop ends after the
+	// normal client cleanup. Called once by Impl::Main, before any thread starts.
+	void StopSignalInstall();
 
 	// Virtual Pure, OS
 protected:
@@ -38,7 +38,7 @@ protected:
 	virtual pid_t GetCurrentProcessId();
 	virtual pid_t GetParentProcessId();
 	virtual pid_t GetParentProcessId(pid_t pid);
-	virtual pid_t GetProcessIdOfName(const std::string& name);
+	virtual bool IsSuperUserId(const std::string& userId);
 	virtual void KillProcess(const std::string& signal, pid_t pid);
 	virtual std::string GetCmdlineOfProcessId(pid_t pid);
 	virtual std::string GetWorkingDirOfProcessId(pid_t pid);
@@ -69,6 +69,7 @@ protected:
 	virtual void TransportListen();
 	virtual bool TransportAccept();
 	virtual int TransportGetClientProcessId();
+	virtual std::string TransportGetClientUserId();
 	virtual int TransportRead(char* buffer, int maxLen);
 	virtual int TransportWrite(const char* buffer, int len);
 	virtual void TransportClientClose();
@@ -81,6 +82,7 @@ protected:
 	// Per-OS bits extracted from the AF_UNIX transport methods.
 	virtual std::string GetIpcRuntimeDir();      // runtime directory hosting the socket
 	virtual int GetSocketPeerPid(HSOCKET s) = 0; // peer pid from kernel socket credentials
+	virtual bool GetSocketPeerUid(HSOCKET s, uid_t& uid) = 0; // peer uid from kernel socket credentials; false if unknown
 
 	virtual std::string StringEnsureInterfaceName(const std::string& str);
 
@@ -90,7 +92,12 @@ protected:
 	virtual std::string SystemWideDataGet(const std::string& key, const std::string& def);
 	virtual bool SystemWideDataDel(const std::string& key);
 	virtual bool SystemWideDataClean();
+	// Replaces the system-wide data file through a temporary file in the same directory: on any failure the
+	// previous file is left as it was.
+	bool SystemWideDataWrite(const std::string& path, const std::string& content);
 	virtual std::string CheckExecutablePathPermissions(const std::string& path);
+	virtual std::string CheckDirectoryRootOnlyIssues(const std::string& path);
+	virtual std::string CheckInPlaceIssues(const std::string& path);
 	virtual std::string SystemWideDataPath() = 0;
 
 	// IPC transport state

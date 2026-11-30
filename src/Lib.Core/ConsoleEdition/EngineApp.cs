@@ -39,6 +39,9 @@ namespace Eddie.Core.ConsoleEdition
 		public override bool OnInit()
 		{
 			Console.CancelKeyPress += new ConsoleCancelEventHandler(Console_CancelKeyPress);
+#if EDDIE_DOTNET
+			RegisterExitOnSigTerm();
+#endif
 
 			return base.OnInit();
 		}

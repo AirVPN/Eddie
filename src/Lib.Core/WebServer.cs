@@ -47,6 +47,33 @@ namespace Eddie.Core
 				return "";
 		}
 
+		// Full path of urlPath under the webui root, or "" if it resolves outside of it or crosses a symlink/junction.
+		private static string ResolveStaticPath(string urlPath)
+		{
+			string root = Path.GetFullPath(GetPath()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+			try
+			{
+				string full = Path.GetFullPath(root + urlPath.TrimStart('/', '\\'));
+
+				StringComparison comparison = (Path.DirectorySeparatorChar == '\\') ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+				if (full.StartsWith(root, comparison) == false)
+					return "";
+
+				// No symlinks or junctions are expected under webui.
+				for (string current = full; current.Length >= root.Length; current = Path.GetDirectoryName(current))
+				{
+					if ((File.Exists(current) || Directory.Exists(current)) && ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0))
+						return "";
+				}
+
+				return full;
+			}
+			catch (Exception)
+			{
+				return "";
+			}
+		}
+
 		public static bool WebUiEnabled()
 		{
 			return (GetPath() != "") && Engine.Instance.ProfileOptions.GetBool("webui.enabled");
@@ -231,6 +258,14 @@ namespace Eddie.Core
 
 		public void SendResponse(HttpListenerContext context)
 		{
+			// Windows HTTP.SYS serves the localhost prefix on every local address (it matches the Host header, which a
+			// remote client sets freely): only loopback clients are answered.
+			if (IsLoopbackClient(context) == false)
+			{
+				context.Response.StatusCode = (int)HttpStatusCode.Forbidden;
+				return;
+			}
+
 			// string physicalPath = GetPath() + request.RawUrl;
 			string bodyResponse = ""; // If valorized, always a dynamic response
 			Dictionary<string, string> requestHeaders = new Dictionary<string, string>();
@@ -355,8 +390,8 @@ namespace Eddie.Core
 				string urlPath = context.Request.Url.LocalPath;
 				if (urlPath == "/")
 					urlPath = IsAuthenticated(context) ? "/index.html" : "/login.html";
-				string localPath = GetPath() + urlPath;
-				if (Platform.Instance.FileExists(localPath))
+				string localPath = ResolveStaticPath(urlPath);
+				if ((localPath != "") && (Platform.Instance.FileExists(localPath)))
 				{
 					if (context.Request.HttpMethod == "GET")
 						WriteFile(context, localPath, false);
@@ -386,7 +421,7 @@ namespace Eddie.Core
 			Json command = jData["data"].Value as Json;
 
 			// Defense in depth: WebServer clients cannot reconfigure the WebServer itself
-			// (the authoritative check is in UiManager, keyed on the sender).
+			// (the authoritative check is WebserverClient.OptionChangeAllowed, applied in ApiManager).
 			if (command != null)
 			{
 				string cmd = command["command"].Value as string;
@@ -572,6 +607,17 @@ namespace Eddie.Core
 			host = host.Trim().Trim('[', ']'); // strip IPv6 brackets
 
 			return (host == "localhost") || (host == "127.0.0.1") || (host == "::1");
+		}
+
+		private static bool IsLoopbackClient(HttpListenerContext context)
+		{
+			IPEndPoint remote = context.Request.RemoteEndPoint;
+			if ((remote == null) || (remote.Address == null))
+				return false;
+			IPAddress address = remote.Address;
+			if (address.IsIPv4MappedToIPv6)
+				address = address.MapToIPv4();
+			return IPAddress.IsLoopback(address);
 		}
 	}
 }

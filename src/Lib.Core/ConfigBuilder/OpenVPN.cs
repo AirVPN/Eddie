@@ -18,12 +18,14 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text;
 
 namespace Eddie.Core.ConfigBuilder
 {
 	public class OpenVPN : IConfigBuilder
 	{
 		public static string AllowedCharsInDirectiveName = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_<>";
+		public static string AllowedCharsInInlineTagName = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
 
 		public class Directive
 		{
@@ -56,8 +58,25 @@ namespace Eddie.Core.ConfigBuilder
 		// Directives the privileged helper refuses in a config body, mirrored here so that a profile
 		// carrying one connects with the directive dropped instead of failing to start. The helper
 		// stays the enforcement point: this list is a convenience, never a security boundary.
-		public bool IsDirectiveRefusedByElevated(string name)
+		public bool IsDirectiveRefusedByElevated(string name, string body)
 		{
+			name = name.Trim().Trim('"', '\'').ToLowerInvariant();
+			if ((name.Length >= 3) && (name.StartsWithInv("--")))
+				name = name.Substring(2);
+			if ((name.Length >= 2) && (name.StartsWithInv("<")) && (name.EndsWithInv(">")))
+				name = name.Substring(1, name.Length - 2);
+
+			if (name == "setenv")
+			{
+				string[] fields = body.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+
+				// 'setenv opt X ...' is processed by OpenVPN as directive 'X ...'
+				if ((fields.Length >= 2) && (fields[0].ToLowerInvariant() == "opt"))
+					return IsDirectiveRefusedByElevated(fields[1], String.Join(" ", fields, 2, fields.Length - 2));
+
+				return (IsSetenvNameAllowedByElevated((fields.Length >= 1) ? fields[0] : "") == false);
+			}
+
 			// Code execution and indirection
 			if (
 				(name == "script-security") ||
@@ -66,15 +85,26 @@ namespace Eddie.Core.ConfigBuilder
 				(name == "down") ||
 				(name == "client-connect") ||
 				(name == "client-disconnect") ||
+				(name == "client-crresponse") ||
 				(name == "learn-address") ||
 				(name == "auth-user-pass-verify") ||
 				(name == "tls-verify") ||
+				(name == "tls-crypt-v2-verify") ||
 				(name == "ipchange") ||
 				(name == "iproute") ||
 				(name == "route-up") ||
 				(name == "route-pre-down") ||
+				(name == "dns-updown") ||
 				(name == "config") ||
 				(name == "include")
+			  )
+				return true;
+
+			// Moving the directory of the commands OpenVPN runs itself
+			if (
+				(name == "win-sys") ||
+				(name == "chroot") ||
+				(name == "cd")
 			  )
 				return true;
 
@@ -86,22 +116,111 @@ namespace Eddie.Core.ConfigBuilder
 				(name == "status-version") ||
 				(name == "writepid") ||
 				(name == "tmp-dir") ||
-				(name == "ifconfig-pool-persist")
+				(name == "ifconfig-pool-persist") ||
+				(name == "genkey") ||
+				(name == "replay-persist") ||
+				(name == "tls-export-cert") ||
+				(name == "port-share")
+			  )
+				return true;
+
+			// Directories read with the privileges of the helper
+			if (
+				(name == "capath") ||
+				(name == "client-config-dir")
 			  )
 				return true;
 
 			// Loading an external module inside the privileged process
 			if (
 				(name == "pkcs11-providers") ||
-				(name == "engine")
+				(name == "show-pkcs11-ids") ||
+				(name == "engine") ||
+				(name == "providers")
 			  )
 				return true;
+
+			// Devices and process control
+			if (
+				(name == "mktun") ||
+				(name == "rmtun") ||
+				(name == "allow-nonadmin") ||
+				(name == "daemon") ||
+				(name == "setcon") ||
+				(name == "msg-channel")
+			  )
+				return true;
+
+			// Server mode ('mode p2p', the default, stays allowed)
+			if (
+				(name == "server") ||
+				(name == "server-ipv6") ||
+				(name == "server-bridge") ||
+				(name == "tls-server")
+			  )
+				return true;
+			if (name == "mode")
+			{
+				string[] fields = body.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+				if ((fields.Length >= 1) && (fields[0].Trim('"', '\'').ToLowerInvariant() == "server"))
+					return true;
+			}
 
 			// Management interface, a control channel on the privileged process
 			if (name.StartsWithInv("management"))
 				return true;
 
 			return false;
+		}
+
+		public static bool IsSetenvNameAllowedByElevated(string name)
+		{
+			if (name.StartsWith("IV_", StringComparison.Ordinal))
+				return true;
+			if (name.StartsWith("UV_", StringComparison.Ordinal))
+				return true;
+			if ((name == "REMOTE_RANDOM_HOSTNAME") || (name == "PUSH_PEER_INFO") || (name == "SERVER_POLL_TIMEOUT") || (name == "FORWARD_COMPATIBLE"))
+				return true;
+			// Read by the OpenVPN 3 library (Hummingbird): 0 means the profile needs no client certificate.
+			if (name == "CLIENT_CERT")
+				return true;
+			return false;
+		}
+
+		// Warnings already written by LogDirectiveRefused in this run of the application.
+		private static HashSet<string> m_refusedReported = new HashSet<string>();
+
+		// Writes the warning about a refused directive, once for each directive and origin in a run of the
+		// application. For 'setenv' the variable is named, never its value.
+		private static void LogDirectiveRefused(string name, string body, string origin)
+		{
+			string what = name;
+			if (name.ToLowerInvariant() == "setenv")
+			{
+				string[] fields = body.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+				int named = ((fields.Length >= 2) && (fields[0].ToLowerInvariant() == "opt")) ? 2 : 1;
+				for (int f = 0; (f < named) && (f < fields.Length); f++)
+				{
+					string field = fields[f].PruneCharsNotIn(AllowedCharsInDirectiveName);
+					if (field.Length > 64)
+						field = field.Substring(0, 64);
+					what += " " + field;
+				}
+			}
+
+			string message = "OpenVPN directive '" + what + "'";
+			if (origin != "")
+				message += " (" + origin + ")";
+			message += " ignored, not allowed in the privileged process";
+
+			lock (m_refusedReported)
+			{
+				if (m_refusedReported.Contains(message))
+					return;
+				m_refusedReported.Add(message);
+			}
+
+			Engine.Instance.Logs.LogWarning(message);
 		}
 
 		public static int DirectiveOrder(string name)
@@ -273,10 +392,13 @@ namespace Eddie.Core.ConfigBuilder
 				RemoveDirective("reneg-packets");
 			}
 
-			if (DisablesDataChannelOffload())
+			if (Engine.Instance.GetOpenVpnTool().VersionAboveOrEqual("2.6")) // 'disable-dco' is unknown before OpenVPN 2.6
 			{
-				if (ExistsDirective("disable-dco") == false)
-					AppendDirective("disable-dco", "", "OS");
+				if (DisablesDataChannelOffload())
+				{
+					if (ExistsDirective("disable-dco") == false)
+						AppendDirective("disable-dco", "", "OS");
+				}
 			}
 
 			// Platform specific
@@ -303,9 +425,9 @@ namespace Eddie.Core.ConfigBuilder
 				// Checked before the directive list is touched, so a dropped directive leaves no
 				// empty entry behind and ExistsDirective() keeps answering on what is really built.
 				if (force == false)
-					if (IsDirectiveRefusedByElevated(name))
+					if (IsDirectiveRefusedByElevated(name, body))
 					{
-						Engine.Instance.Logs.LogWarning("OpenVPN directive '" + name + "' ignored, not allowed in the privileged process");
+						LogDirectiveRefused(name, body, comment);
 						return;
 					}
 
@@ -319,11 +441,64 @@ namespace Eddie.Core.ConfigBuilder
 					Directives[name] = new List<Directive>();
 				}
 
+				if ((name.StartsWithInv("<")) && (name.ToLowerInvariant() != "<connection>"))
+					body = RemoveInlineTextRefusedByElevated(name, body);
+
 				Directive d = new Directive();
 				d.Text = body.Trim();
 				d.Comment = comment.Trim();
 				Directives[name].Add(d);
 			}
+		}
+
+		// An inline block without the text lines, outside its PEM sections, that read as a directive the elevated
+		// helper refuses. The helper checks every line of a configuration as a directive, also inside the inline
+		// blocks: the text form of a certificate or the attributes of a key exported from a PKCS#12 file have lines
+		// such as "Key Attributes: <No Attributes>", directive 'key' with a file. OpenVPN ignores the text outside
+		// the sections. A block without sections (credentials, fingerprints, base64) is returned as it is.
+		public string RemoveInlineTextRefusedByElevated(string name, string body)
+		{
+			string[] lines = body.Split('\n');
+
+			bool hasSection = false;
+			foreach (string line in lines)
+			{
+				if (line.Trim().StartsWith("-----BEGIN ", StringComparison.Ordinal))
+					hasSection = true;
+			}
+			if (hasSection == false)
+				return body;
+
+			List<string> result = new List<string>();
+			bool inSection = false;
+			int removed = 0;
+			foreach (string line in lines)
+			{
+				string lineTrim = line.Trim();
+				if (lineTrim.StartsWith("-----BEGIN ", StringComparison.Ordinal))
+					inSection = true;
+
+				bool remove = false;
+				if (inSection == false)
+				{
+					List<LineToken> tokens = ParseLine(line);
+					if (tokens.Count > 0)
+						remove = ((GetFileToken(tokens) != -1) || (IsDirectiveRefusedByElevated(tokens[0].Value, line.Substring(tokens[0].End))));
+				}
+
+				if (remove)
+					removed++;
+				else
+					result.Add(line);
+
+				if (lineTrim.StartsWith("-----END ", StringComparison.Ordinal))
+					inSection = false;
+			}
+
+			if (removed > 0)
+				Engine.Instance.Logs.LogVerbose("OpenVPN block " + name + ": " + removed.ToString() + " text line(s) outside its PEM sections removed, not allowed in the privileged process");
+
+			return String.Join("\n", result.ToArray());
 		}
 
 		public bool ExistsDirective(string name)
@@ -493,6 +668,13 @@ namespace Eddie.Core.ConfigBuilder
 						throw new Exception("Syntax error"); // TOTRANSLATE
 
 					directiveName = text.Substring(0, posEndStartTag + 1);
+
+					// A tag name with other characters would be renamed by AppendDirective (e.g. "<c/a>" becomes "<ca>")
+					// while its block ends at the original closing tag.
+					string tagName = directiveName.Substring(1, directiveName.Length - 2);
+					if ((tagName == "") || (tagName.PruneCharsNotIn(AllowedCharsInInlineTagName) != tagName))
+						throw new Exception("Syntax error"); // TOTRANSLATE
+
 					string endTag = directiveName.Replace("<", "</");
 					int posEndTag = text.IndexOf(endTag, StringComparison.InvariantCulture);
 					if (posEndTag == -1)
@@ -632,6 +814,8 @@ namespace Eddie.Core.ConfigBuilder
 		public void NormalizeRelativePath(string path)
 		{
 			// NB: Assume that path it's the first field of directive body.
+			NormalizeRelativePathDirective("askpass", path);
+			NormalizeRelativePathDirective("auth-gen-token-secret", path);
 			NormalizeRelativePathDirective("auth-user-pass", path);
 			NormalizeRelativePathDirective("ca", path);
 			NormalizeRelativePathDirective("cert", path);
@@ -644,6 +828,7 @@ namespace Eddie.Core.ConfigBuilder
 			NormalizeRelativePathDirective("secret", path);
 			NormalizeRelativePathDirective("tls-auth", path);
 			NormalizeRelativePathDirective("tls-crypt", path);
+			NormalizeRelativePathDirective("tls-crypt-v2", path);
 		}
 
 		public void NormalizeRelativePathDirective(string name, string basePath)
@@ -658,7 +843,7 @@ namespace Eddie.Core.ConfigBuilder
 						continue;
 					List<string> fields = body.StringToList(" ");
 					if (fields.Count < 1)
-						return;
+						continue;
 					string path = fields[0];
 					fields.RemoveAt(0);
 					if ((path.StartsWith("\"", StringComparison.InvariantCulture)) && (path.EndsWith("\"", StringComparison.InvariantCulture)))
@@ -675,6 +860,180 @@ namespace Eddie.Core.ConfigBuilder
 		{
 			path = path.Replace("\\", "\\\\"); // Escaping for Windows
 			return "\"" + path + "\"";
+		}
+
+		// A token of a config line: its value, and its position in the line (quotes included, End excluded).
+		public class LineToken
+		{
+			public string Value = "";
+			public int Start = 0;
+			public int End = 0;
+		}
+
+		// Reads a config line as the elevated helper does (IBase::ParseOpenVpnConfigLine, which follows OpenVPN
+		// parse_line()): double quotes, single quotes, backslash escapes, comments. No token for a line without
+		// a directive. A byte order mark at the start of the line is skipped, as the helper does.
+		public static List<LineToken> ParseLine(string line)
+		{
+			const int stateInitial = 0;
+			const int stateUnquoted = 1;
+			const int stateQuoted = 2;
+			const int stateSingleQuoted = 3;
+
+			List<LineToken> tokens = new List<LineToken>();
+			StringBuilder token = new StringBuilder();
+			int tokenStart = 0;
+			int state = stateInitial;
+			bool backslash = false;
+
+			for (int i = (line.StartsWith("\uFEFF", StringComparison.Ordinal) ? 1 : 0); i <= line.Length; i++)
+			{
+				char c = (i < line.Length) ? line[i] : '\0';
+				bool isSpace = ((c == '\0') || (c == ' ') || ((c >= '\t') && (c <= '\r')));
+				bool output = false;
+				bool done = false;
+
+				if ((backslash == false) && (c == '\\') && (state != stateSingleQuoted))
+				{
+					backslash = true;
+					continue;
+				}
+
+				if (state == stateInitial)
+				{
+					if (isSpace == false)
+					{
+						if ((c == ';') || (c == '#'))
+							break;
+
+						tokenStart = backslash ? (i - 1) : i;
+
+						if ((backslash == false) && (c == '"'))
+							state = stateQuoted;
+						else if ((backslash == false) && (c == '\''))
+							state = stateSingleQuoted;
+						else
+						{
+							output = true;
+							state = stateUnquoted;
+						}
+					}
+				}
+				else if (state == stateUnquoted)
+				{
+					if ((backslash == false) && (isSpace))
+						done = true;
+					else
+						output = true;
+				}
+				else if (state == stateQuoted)
+				{
+					if ((backslash == false) && (c == '"'))
+						done = true;
+					else
+						output = true;
+				}
+				else
+				{
+					if (c == '\'')
+						done = true;
+					else
+						output = true;
+				}
+
+				backslash = false;
+
+				if (done)
+				{
+					LineToken t = new LineToken();
+					t.Value = token.ToString();
+					t.Start = tokenStart;
+					t.End = (state == stateUnquoted) ? i : (i + 1);
+					tokens.Add(t);
+					token.Length = 0;
+					state = stateInitial;
+				}
+
+				if ((output) && (c != '\0'))
+					token.Append(c);
+			}
+
+			if (state != stateInitial)
+			{
+				LineToken t = new LineToken();
+				t.Value = token.ToString();
+				t.Start = tokenStart;
+				t.End = line.Length;
+				tokens.Add(t);
+			}
+
+			return tokens;
+		}
+
+		// The line with a token replaced by a path.
+		public string ReplaceLineTokenWithPath(string line, LineToken token, string path)
+		{
+			return line.Substring(0, token.Start) + EncodePath(path) + line.Substring(token.End);
+		}
+
+		// Index, among the tokens of a config line, of the argument that names a file OpenVPN reads (certificates,
+		// keys, CRL, user and password of the VPN or of a proxy, key passphrase); -1 when the line has none.
+		// Same rule as the elevated helper (IBase::CheckValidOpenVpnConfigContent), which accepts there only a
+		// file it wrote itself.
+		public static int GetFileToken(List<LineToken> tokens)
+		{
+			if (tokens.Count == 0)
+				return -1;
+
+			// 'setenv opt X ...' makes OpenVPN process 'X ...' as a directive of its own.
+			int first = 0;
+			string directive = NormalizeLineDirectiveName(tokens[0].Value);
+			while ((directive == "setenv") && (tokens.Count > first + 2) && (ToLowerAscii(tokens[first + 1].Value) == "opt"))
+			{
+				first += 2;
+				directive = NormalizeLineDirectiveName(tokens[first].Value);
+			}
+
+			int fileToken = -1;
+			if ((directive == "auth-user-pass") || (directive == "http-proxy-user-pass") || (directive == "askpass") ||
+				(directive == "ca") || (directive == "cert") || (directive == "key") || (directive == "extra-certs") ||
+				(directive == "dh") || (directive == "pkcs12") || (directive == "crl-verify") ||
+				(directive == "tls-auth") || (directive == "tls-crypt") || (directive == "tls-crypt-v2") ||
+				(directive == "secret") || (directive == "auth-gen-token-secret"))
+				fileToken = first + 1;
+			else if ((directive == "http-proxy") || (directive == "socks-proxy"))
+				fileToken = first + 3;
+
+			if ((fileToken == -1) || (tokens.Count <= fileToken))
+				return -1;
+
+			// The two keywords of 'http-proxy' that are not a file.
+			if ((directive == "http-proxy") && ((tokens[fileToken].Value == "auto") || (tokens[fileToken].Value == "auto-nct")))
+				return -1;
+
+			return fileToken;
+		}
+
+		// Same as IBase::NormalizeOpenVpnDirectiveName of the elevated helper.
+		private static string NormalizeLineDirectiveName(string token)
+		{
+			string name = token;
+
+			if ((name.Length >= 3) && (name.StartsWith("--", StringComparison.Ordinal)))
+				name = name.Substring(2);
+
+			if ((name.Length >= 2) && (name[0] == '<') && (name[name.Length - 1] == '>'))
+				name = name.Substring(1, name.Length - 2);
+
+			return ToLowerAscii(name);
+		}
+
+		private static string ToLowerAscii(string value)
+		{
+			StringBuilder result = new StringBuilder(value.Length);
+			foreach (char c in value)
+				result.Append(((c >= 'A') && (c <= 'Z')) ? (char)(c + 32) : c);
+			return result.ToString();
 		}
 
 		// Virtual

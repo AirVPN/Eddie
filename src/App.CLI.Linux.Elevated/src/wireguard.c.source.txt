@@ -14,5 +14,5 @@ Project:
 Imported into Eddie: 2.21.0 (2021-05-27).
 Last refresh in repo: 2.24.0 (2023-11-11).
 
-Last check against upstream: 2026-06-11 — local file matches current upstream
+Last check against upstream: 2026-06-11, local file matches current upstream
 (byte-identical at time of check).

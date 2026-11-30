@@ -491,6 +491,68 @@ namespace Eddie.Platform.MacOS
 			report.Add("ifconfig", (LocateExecutable("ifconfig") != "") ? SystemExec.Exec0(LocateExecutable("ifconfig")) : "'ifconfig' " + LanguageManager.GetText(LanguageItems.NotFound));
 		}
 
+		private string GetSingleInstancePidPath()
+		{
+			return DirectoryTemp() + DirSep + Constants.Name + "_" + Constants.AppID + ".pid";
+		}
+
+		public override bool OnCheckSingleInstance()
+		{
+			try
+			{
+				System.Diagnostics.Process current = System.Diagnostics.Process.GetCurrentProcess();
+				string path = GetSingleInstancePidPath();
+				if (File.Exists(path))
+				{
+					int otherId;
+					if ((int.TryParse(FileContentsReadText(path), out otherId)) && (otherId != current.Id))
+					{
+						try
+						{
+							using (System.Diagnostics.Process other = System.Diagnostics.Process.GetProcessById(otherId))
+							{
+								// A different name means the pid was reused by an unrelated process.
+								if ((other.HasExited == false) && (other.ProcessName == current.ProcessName))
+									return false;
+							}
+						}
+						catch (ArgumentException)
+						{
+							// No process with that id: stale pid file.
+						}
+					}
+				}
+
+				FileContentsWriteText(path, current.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), System.Text.Encoding.ASCII);
+				return true;
+			}
+			catch (Exception e)
+			{
+				Engine.Instance.Logs.Log(e);
+				return true;
+			}
+		}
+
+		public override void OnCheckSingleInstanceClear()
+		{
+			try
+			{
+#if EDDIE_DOTNET
+				int currentId = Environment.ProcessId;
+#else
+				int currentId = System.Diagnostics.Process.GetCurrentProcess().Id;
+#endif
+				string path = GetSingleInstancePidPath();
+				int otherId;
+				if ((File.Exists(path)) && (int.TryParse(FileContentsReadText(path), out otherId)) && (otherId == currentId))
+					FileDelete(path);
+			}
+			catch (Exception e)
+			{
+				Engine.Instance.Logs.Log(e);
+			}
+		}
+
 		public override Dictionary<string, string> GetProcessesList()
 		{
 			// We experience some crash under OSX with the base method.
@@ -570,6 +632,10 @@ namespace Eddie.Platform.MacOS
 				}
 			}
 
+			XmlElement nodeWorkaround = root.GetFirstElementByTagName("WorkaroundIpv6DnsLookup");
+			if (nodeWorkaround != null)
+				m_workaroundIpv6DnsLookupEnableInterface = nodeWorkaround.GetAttributeString("iface", "");
+
 			base.OnRecoveryLoad(root);
 		}
 
@@ -597,6 +663,12 @@ namespace Eddie.Platform.MacOS
 					XmlElement nodeEntry = nodeDns.AppendChild(doc.CreateElement("entry")) as XmlElement;
 					entry.WriteXML(nodeEntry);
 				}
+			}
+
+			if (m_workaroundIpv6DnsLookupEnableInterface != "")
+			{
+				XmlElement nodeWorkaround = (XmlElement)root.AppendChild(doc.CreateElement("WorkaroundIpv6DnsLookup"));
+				nodeWorkaround.SetAttributeString("iface", m_workaroundIpv6DnsLookupEnableInterface);
 			}
 		}
 
@@ -744,6 +816,7 @@ namespace Eddie.Platform.MacOS
 				{
 					Engine.Instance.Logs.LogVerbose(msg + " activated");
 					m_workaroundIpv6DnsLookupEnableInterface = connection.Interface.Name;
+					Recovery.Save();
 				}
 				else
 				{
@@ -780,6 +853,9 @@ namespace Eddie.Platform.MacOS
 				{
 					Engine.Instance.Logs.LogVerbose(msg + " unexpected result");
 				}
+
+				m_workaroundIpv6DnsLookupEnableInterface = "";
+				Recovery.Save();
 			}
 			return true;
 		}

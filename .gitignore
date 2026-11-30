@@ -149,11 +149,11 @@ repository/files/*
 
 # Staff local files (keep selected spikes tracked)
 staff/*
-!staff/test-geoip/
-!staff/test-geoip/**
+!staff/TestApps/
+!staff/TestApps/**
+staff/TestApps/**/bin/
+staff/TestApps/**/obj/
+staff/TestApps/**/out/
 !staff/json-migration-test/
 !staff/json-migration-test/**
-!staff/test-map/
-!staff/test-map/**
-staff/test-map/*/bin/
 

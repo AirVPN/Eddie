@@ -17,24 +17,38 @@
 // </eddie_source_header>
 
 // Note: run on Windows, not tested on other OS.
+// No arguments: rewrite version and copyright fields under src/ from Constants.VersionDesc.
+// --check: write nothing, list files whose version fields differ from VersionDesc.
+// Exit code: 0 ok, 1 version mismatch (--check only), 2 error.
 
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
 
-string repoDir = new DirectoryInfo(System.Environment.ProcessPath + "\\..\\..\\..\\..\\..\\..\\").FullName;
+bool checkOnly = (args.Length > 0) && (args[0] == "--check");
 
-string constantsCsPath = repoDir + "\\src\\Lib.Core\\Constants.cs";
+string repoDir = FindRepoDir(AppContext.BaseDirectory);
+if (repoDir == "")
+{
+	Console.WriteLine("Error: repository root not found (src/Lib.Core/Constants.cs).");
+	return 2;
+}
+
+string constantsCsPath = Path.Combine(repoDir, "src", "Lib.Core", "Constants.cs");
 string constantsBody = File.ReadAllText(constantsCsPath);
 string version = Regex.Match(constantsBody, "VersionDesc = \"([0-9\\.]+)\"").Groups[1].Value;
+if (version == "")
+{
+	Console.WriteLine("Error: VersionDesc not found in " + constantsCsPath);
+	return 2;
+}
 string year = DateTime.Now.Year.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-Console.WriteLine("Processing...");
+Console.WriteLine((checkOnly ? "Checking" : "Processing") + " version " + version + "...");
 
-string srcDir = repoDir + "/src/";
 List<FileInfo> srcFiles = new();
-FilesList(srcDir, srcFiles);
+FilesList(Path.Combine(repoDir, "src"), srcFiles);
 
 List<string> Extensions = new();
 Extensions.Add(".cs");
@@ -46,51 +60,26 @@ Extensions.Add(".rc");
 Extensions.Add(".plist");
 Extensions.Add(".csproj");
 
+int mismatches = 0;
+
 foreach (FileInfo f in srcFiles)
 {
 	if (Extensions.Contains(f.Extension.ToLowerInvariant()))
 	{
 		string original = File.ReadAllText(f.FullName);
-		string adapted = original;
+		string versioned = AdaptVersion(f, original, version);
 
-		//Console.WriteLine("Checking " + f.FullName);
-
-		// We know we can share an unique AssemblyInfo.cs between project, but we prefer keep distinct.
-
-		if (f.Name == "AssemblyInfo.cs")
+		if (checkOnly)
 		{
-			adapted = Regex.Replace(adapted, "\\[assembly: AssemblyVersion\\(\".+?\"\\)\\]", "[assembly: AssemblyVersion(\"" + version + ".0\")]");
-			adapted = Regex.Replace(adapted, "\\[assembly: AssemblyFileVersion\\(\".+?\"\\)\\]", "[assembly: AssemblyFileVersion(\"" + version + ".0\")]");
-			adapted = Regex.Replace(adapted, "\\[assembly: AssemblyCopyright\\(\".+?\"\\)\\]", "[assembly: AssemblyCopyright(\"Copyright (C) 2011 - " + year + " AirVPN\")]");
+			if (versioned != original)
+			{
+				Console.WriteLine("Version mismatch: " + f.FullName);
+				mismatches++;
+			}
+			continue;
 		}
 
-		if (f.Extension == ".rc")
-		{
-			adapted = Regex.Replace(adapted, "FILEVERSION .+", "FILEVERSION " + version.Replace(".", ",") + ",0");
-			adapted = Regex.Replace(adapted, "PRODUCTVERSION .+", "PRODUCTVERSION " + version.Replace(".", ",") + ",0");
-			adapted = Regex.Replace(adapted, "VALUE \"FileVersion\", \".+?\"", "VALUE \"FileVersion\", \"" + version + ".0\"");
-			adapted = Regex.Replace(adapted, "VALUE \"ProductVersion\", \".+?\"", "VALUE \"ProductVersion\", \"" + version + ".0\"");
-			adapted = Regex.Replace(adapted, "VALUE \"LegalCopyright\", \".+?\"", "VALUE \"LegalCopyright\", \"Copyright (C) 2011 - " + year + " AirVPN\"");
-		}
-
-		if (f.Extension == ".cs")
-		{
-			adapted = Regex.Replace(adapted, "^// Copyright \\(C\\)2014-.+ AirVPN", "// Copyright (C)2014-" + year + " AirVPN", RegexOptions.Multiline);
-		}
-
-		if (f.Extension == ".csproj")
-		{
-			// Element form only: PackageReference uses the Version="..." attribute, which is intentionally not matched.
-			adapted = Regex.Replace(adapted, "<FileVersion>.+?</FileVersion>", "<FileVersion>" + version + ".0</FileVersion>");
-			adapted = Regex.Replace(adapted, "<AssemblyVersion>.+?</AssemblyVersion>", "<AssemblyVersion>" + version + ".0</AssemblyVersion>");
-			adapted = Regex.Replace(adapted, "<Version>.+?</Version>", "<Version>" + version + "</Version>");
-			adapted = Regex.Replace(adapted, "<ReleaseVersion>.+?</ReleaseVersion>", "<ReleaseVersion>" + version + "</ReleaseVersion>");
-		}
-
-		if (f.Name == "Info.plist")
-		{
-			adapted = Regex.Replace(adapted, "\\<key\\>CFBundleShortVersionString\\</key\\>\\s+\\<string\\>(.*?)\\</string\\>", "<key>CFBundleShortVersionString</key>\r\n\t<string>" + version + "</string>", RegexOptions.Multiline);
-		}
+		string adapted = AdaptCopyright(f, versioned, year);
 
 		if (original != adapted)
 		{
@@ -98,20 +87,94 @@ foreach (FileInfo f in srcFiles)
 
 			File.WriteAllText(f.FullName, adapted);
 		}
-		else
-		{
-			// Console.WriteLine("Untouch " + f.FullName);
-		}
 	}
 }
 
-Console.WriteLine("Done.");
-Console.ReadLine();
+if (checkOnly)
+{
+	if (mismatches > 0)
+	{
+		Console.WriteLine(mismatches + " file(s) not at version " + version + ". Run App.Checking without arguments and commit.");
+		return 1;
+	}
 
+	Console.WriteLine("All version fields at " + version + ".");
+	return 0;
+}
+
+Console.WriteLine("Done.");
+return 0;
+
+// We know we can share an unique AssemblyInfo.cs between project, but we prefer keep distinct.
+static string AdaptVersion(FileInfo f, string body, string version)
+{
+	if (f.Name == "AssemblyInfo.cs")
+	{
+		body = Regex.Replace(body, "\\[assembly: AssemblyVersion\\(\".+?\"\\)\\]", "[assembly: AssemblyVersion(\"" + version + ".0\")]");
+		body = Regex.Replace(body, "\\[assembly: AssemblyFileVersion\\(\".+?\"\\)\\]", "[assembly: AssemblyFileVersion(\"" + version + ".0\")]");
+	}
+
+	if (f.Extension == ".rc")
+	{
+		body = Regex.Replace(body, "FILEVERSION [^\r\n]+", "FILEVERSION " + version.Replace(".", ",") + ",0");
+		body = Regex.Replace(body, "PRODUCTVERSION [^\r\n]+", "PRODUCTVERSION " + version.Replace(".", ",") + ",0");
+		body = Regex.Replace(body, "VALUE \"FileVersion\", \".+?\"", "VALUE \"FileVersion\", \"" + version + ".0\"");
+		body = Regex.Replace(body, "VALUE \"ProductVersion\", \".+?\"", "VALUE \"ProductVersion\", \"" + version + ".0\"");
+	}
+
+	if (f.Extension == ".csproj")
+	{
+		// Element form only: PackageReference uses the Version="..." attribute, which is intentionally not matched.
+		body = Regex.Replace(body, "<FileVersion>.+?</FileVersion>", "<FileVersion>" + version + ".0</FileVersion>");
+		body = Regex.Replace(body, "<AssemblyVersion>.+?</AssemblyVersion>", "<AssemblyVersion>" + version + ".0</AssemblyVersion>");
+		body = Regex.Replace(body, "<Version>.+?</Version>", "<Version>" + version + "</Version>");
+		body = Regex.Replace(body, "<ReleaseVersion>.+?</ReleaseVersion>", "<ReleaseVersion>" + version + "</ReleaseVersion>");
+	}
+
+	if (f.Name == "Info.plist")
+	{
+		body = Regex.Replace(body, "\\<key\\>CFBundleShortVersionString\\</key\\>\\s+\\<string\\>(.*?)\\</string\\>", "<key>CFBundleShortVersionString</key>\r\n\t<string>" + version + "</string>", RegexOptions.Multiline);
+	}
+
+	return body;
+}
+
+static string AdaptCopyright(FileInfo f, string body, string year)
+{
+	if (f.Name == "AssemblyInfo.cs")
+		body = Regex.Replace(body, "\\[assembly: AssemblyCopyright\\(\".+?\"\\)\\]", "[assembly: AssemblyCopyright(\"Copyright (C) 2011 - " + year + " AirVPN\")]");
+
+	if (f.Extension == ".rc")
+		body = Regex.Replace(body, "VALUE \"LegalCopyright\", \".+?\"", "VALUE \"LegalCopyright\", \"Copyright (C) 2011 - " + year + " AirVPN\"");
+
+	if (f.Extension == ".cs")
+		body = Regex.Replace(body, "^// Copyright \\(C\\)2014-.+ AirVPN", "// Copyright (C)2014-" + year + " AirVPN", RegexOptions.Multiline);
+
+	return body;
+}
+
+// First ancestor of the executable directory that contains src/Lib.Core/Constants.cs, "" if none.
+static string FindRepoDir(string startDir)
+{
+	DirectoryInfo d = new DirectoryInfo(startDir);
+	while (d != null)
+	{
+		if (File.Exists(Path.Combine(d.FullName, "src", "Lib.Core", "Constants.cs")))
+			return d.FullName;
+		d = d.Parent;
+	}
+	return "";
+}
+
+// Build output folders are skipped: they hold copies of sources and generated files.
 static void FilesList(string dir, List<FileInfo> result)
 {
 	foreach (string d in Directory.GetDirectories(dir))
 	{
+		string name = Path.GetFileName(d);
+		if ((name == "bin") || (name == "obj"))
+			continue;
+
 		foreach (string f in Directory.GetFiles(d))
 		{
 			result.Add(new FileInfo(f));

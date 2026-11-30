@@ -40,9 +40,25 @@ namespace Eddie.Core
 				Pendings.Add(Redact(data));
 		}
 
+		// Options that reconfigure remote/agent access or select programs run by Eddie: changeable only on the host.
+		public static bool OptionChangeAllowed(string name)
+		{
+			if (name == null)
+				return false;
+			if (name.StartsWithInv("webui.") || name.StartsWithInv("mcp.") || name.StartsWithInv("event."))
+				return false;
+			if (name.StartsWithInv("tools.") && (name.EndsWithInv(".path") || name.EndsWithInv(".location")))
+				return false;
+			Dictionary<string, ProfileOption> options = Engine.Instance.ProfileOptions.Dict;
+			if (options.ContainsKey(name) && options[name].InternalOnly)
+				return false;
+			return true;
+		}
+
 		// The browser is an untrusted client: blank the value of any option flagged as Secret
-		// before it reaches the pull queue. The broadcast Json is shared across clients, so a
-		// clone is required to avoid altering the copy delivered to trusted (embedded) clients.
+		// and flag as "hostonly" the options it cannot change, before it reaches the pull queue.
+		// The broadcast Json is shared across clients, so a clone is required to avoid altering
+		// the copy delivered to trusted (embedded) clients.
 		private Json Redact(Json data)
 		{
 			if (data == null)
@@ -61,6 +77,8 @@ namespace Eddie.Core
 						JsonValue option = options[name];
 						if (Conversions.ToBool(option["secret"].Value))
 							option["value"].Value = "";
+						if (OptionChangeAllowed(name) == false)
+							option["hostonly"].Value = true;
 					}
 				}
 				return redacted;

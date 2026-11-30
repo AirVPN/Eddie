@@ -19,6 +19,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
 
 #pragma warning disable CA1416 // Windows only
@@ -178,6 +179,7 @@ namespace Eddie.Forms.Skin
 			return t;
 		}
 
+		// Entries that are not numbers or are out of range (damaged profile, different column count) are ignored.
 		public void SetUserPrefs(string value)
 		{
 			if (value.Trim() == "")
@@ -191,9 +193,12 @@ namespace Eddie.Forms.Skin
 				{
 					if (HeaderStyle == ColumnHeaderStyle.Clickable)
 					{
-						int sortColumn = Convert.ToInt32(sortParts[0]);
-						string sortDirection = sortParts[1];
-						SetSort(sortColumn, sortDirection == "A" ? SortOrder.Ascending : SortOrder.Descending);
+						int sortColumn;
+						if ((int.TryParse(sortParts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out sortColumn)) && (sortColumn >= -1) && (sortColumn < Columns.Count))
+						{
+							string sortDirection = sortParts[1];
+							SetSort(sortColumn, sortDirection == "A" ? SortOrder.Ascending : SortOrder.Descending);
+						}
 					}
 				}
 
@@ -203,11 +208,13 @@ namespace Eddie.Forms.Skin
 					if (parts.Length > colIndex + 1)
 					{
 						string[] colParts = parts[colIndex + 1].Split(',');
-						if (colParts.Length == 2)
+						int displayIndex;
+						int width;
+						if ((colParts.Length == 2) &&
+							(int.TryParse(colParts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out displayIndex)) &&
+							(int.TryParse(colParts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out width)) &&
+							(displayIndex >= 0) && (displayIndex < Columns.Count))
 						{
-							int displayIndex = Convert.ToInt32(colParts[0]);
-							int width = Convert.ToInt32(colParts[1]);
-
 							col.DisplayIndex = displayIndex;
 							col.Width = width;
 						}

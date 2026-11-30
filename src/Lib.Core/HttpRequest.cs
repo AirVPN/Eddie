@@ -45,7 +45,11 @@ namespace Eddie.Core
 			j["iplayer"].Value = IpLayer;
 			j["resolve-single"].Value = ForceResolve;
 			j["timeout"].Value = Engine.Instance.ProfileOptions.GetInt("http.timeout");
-			j["cacert"].Value = SystemExec.EscapePath(Engine.Instance.LocateResource("cacert.pem"));
+			// Empty cacert: native code uses the default CA store of the TLS backend.
+			if (Engine.Instance.ProfileOptions.GetLower("http.ca") == "bundled")
+				j["cacert"].Value = SystemExec.EscapePath(Engine.Instance.LocateResource("cacert.pem"));
+			else
+				j["cacert"].Value = "";
 			j["useragent"].Value = Constants.Name + "/" + Constants.VersionDesc;
 
 			// Don't use proxy if connected to the VPN, or in special cases (checking) during connection.

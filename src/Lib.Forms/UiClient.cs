@@ -41,6 +41,9 @@ namespace Eddie.Forms
 
 			try
 			{
+				if (GuiUtils.EnsureUnixBitmapCursors())
+					Engine.Instance.Logs.Log(LogType.Verbose, "The X server reports a zero cursor size: resize and split cursors replaced by the default cursor.");
+
 				Skin.SkinUtils.Init();
 
 				SplashWindow = new Forms.WindowSplash();
@@ -50,7 +53,7 @@ namespace Eddie.Forms
 			}
 			catch (Exception ex)
 			{
-				Engine.Instance.Logs.LogFatal("Cannot initialize UI. Probably a DISPLAY issue, ensure your are not running as root. Error:" + ex.Message);
+				Engine.Instance.Logs.LogFatal("Cannot initialize UI. Ensure a graphical session is available (DISPLAY) and you are not running as root. Error: " + ex.Message);
 				return false;
 			}
 

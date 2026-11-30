@@ -80,6 +80,8 @@ namespace Eddie.Platform.MacOS
 		{
 			base.Deactivation();
 
+			m_connected = false;
+
 			string result = Engine.Instance.Elevated.DoCommandSync("netlock-pf-deactivate", "prev", (m_prevActive ? "enabled" : "disabled"));
 			if (result != "")
 				throw new Exception("Unexpected result: " + result);
@@ -138,7 +140,7 @@ namespace Eddie.Platform.MacOS
 			pf += "set block-policy return\n"; // 2.9 
 
 			pf += "# Skip interfaces: lo0 and utun (only when connected)\n"; // 2.9
-			if (m_connected)
+			if ((m_connected) && (Engine.Instance.Connection != null) && (Engine.Instance.Connection.Interface != null))
 			{
 				pf += "set skip on { lo0 " + Engine.Instance.Connection.Interface.Id + " }\n";
 			}
@@ -204,13 +206,21 @@ namespace Eddie.Platform.MacOS
 				pf += "pass out quick inet from 172.16.0.0/12 to 239.255.255.253/32\n";
 				pf += "pass out quick inet from 10.0.0.0/8 to 239.255.255.253/32\n";
 
+				pf += "# IPv4 - Multicast and broadcast from private networks (service discovery announcements and responses, e.g. mDNS, SSDP)\n";
+				pf += "pass in quick inet from 192.168.0.0/16 to 224.0.0.0/4\n";
+				pf += "pass in quick inet from 172.16.0.0/12 to 224.0.0.0/4\n";
+				pf += "pass in quick inet from 10.0.0.0/8 to 224.0.0.0/4\n";
+				pf += "pass in quick inet from 192.168.0.0/16 to 255.255.255.255/32\n";
+				pf += "pass in quick inet from 172.16.0.0/12 to 255.255.255.255/32\n";
+				pf += "pass in quick inet from 10.0.0.0/8 to 255.255.255.255/32\n";
+
 				pf += "# IPv6 - Allow Link-Local addresses\n";
 				pf += "pass out quick inet6 from fe80::/10 to fe80::/10\n";
 				pf += "pass in quick inet6 from fe80::/10 to fe80::/10\n";
 
-				pf += "# IPv6 - Allow Link-Local addresses\n";
-				pf += "pass out quick inet6 from ff00::/8 to ff00::/8\n";
-				pf += "pass in quick inet6 from ff00::/8 to ff00::/8\n";
+				pf += "# IPv6 - Allow multicast from Link-Local addresses\n";
+				pf += "pass out quick inet6 from fe80::/10 to ff00::/8\n";
+				pf += "pass in quick inet6 from fe80::/10 to ff00::/8\n";
 
 				pf += "# IPv6 - Allow ULA addresses\n"; // 2.24.3
 				pf += "pass out quick inet6 from fc00::/7 to fc00::/7\n";

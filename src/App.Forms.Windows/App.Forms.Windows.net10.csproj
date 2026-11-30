@@ -6,9 +6,9 @@
 		<Product>Eddie-CLI-Windows</Product>
 		<AssemblyTitle>Eddie-CLI-Windows</AssemblyTitle>
 		<Company>AirVPN</Company>
-		<FileVersion>2.26.0.0</FileVersion>
-		<AssemblyVersion>2.26.0.0</AssemblyVersion>
-		<ReleaseVersion>2.26.0</ReleaseVersion>		
+		<FileVersion>2.27.3.0</FileVersion>
+		<AssemblyVersion>2.27.3.0</AssemblyVersion>
+		<ReleaseVersion>2.27.3</ReleaseVersion>		
 		<Authors>Eddie Team</Authors>
 		<PackageProjectUrl>https://eddie.website</PackageProjectUrl>
 	</PropertyGroup>

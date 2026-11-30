@@ -81,7 +81,7 @@ namespace Eddie.Core.Providers
 					throw new Exception("Unexpected missing 'remote' directive");
 				ConfigBuilder.OpenVPN.Directive directiveRemote = directiveRemotes[0];
 				if (connectionOpenVPN.ConfigStartup.ExistsDirective("remote-random"))
-					directiveRemote = directiveRemotes[RandomGenerator.GetInt(0, directiveRemotes.Count - 1)];
+					directiveRemote = directiveRemotes[RandomGenerator.GetInt(0, directiveRemotes.Count)];
 				string[] remoteParts = directiveRemote.Text.Trim().Split(' ');
 				if (remoteParts.Length > 0)
 				{

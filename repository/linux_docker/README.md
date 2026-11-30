@@ -12,11 +12,11 @@ than the signing secrets needs to be backed up.
 
 ## Files
 
-- `Dockerfile.bookworm` — the builder image (toolchain, GTK 3/4 dev, .NET 10).
-- `run-in-container.sh` — in-container runner: rsyncs the read-only source to a
+- `Dockerfile.bookworm`: the builder image (toolchain, GTK 3/4 dev, .NET 10).
+- `run-in-container.sh`: in-container runner, rsyncs the read-only source to a
   writable working copy, then runs the requested command from the repo root.
-- `build-image.sh <x64|arm64|arm32>` — builds/tags `eddie-bookworm:<arch>`.
-- `build.sh <x64|arm64|arm32>` — runs `build_all_linux_private.sh`
+- `build-image.sh <x64|arm64|arm32>`: builds/tags `eddie-bookworm:<arch>`.
+- `build.sh <x64|arm64|arm32>`: runs `build_all_linux_private.sh`
   (universal `u` line) inside the container, with signing + deploy by default.
 
 ## Host layout (defaults)
@@ -36,9 +36,9 @@ The source is mounted read-only; `run-build.sh` makes the writable copy with
 
 `build.sh` with deploy enabled (default) expects in `/opt/eddie-signing`:
 
-- `eddie.website_deploy.key` — ssh key used by `linux_common/deploy.sh` (scp).
-- `eddie_gpg_2026.key` — OpenPGP **secret** key for `apt@eddie.website`.
-- `eddie_gpg_2026.passphrase` — passphrase for the secret key.
+- `eddie.website_deploy.key`: ssh key used by `linux_common/deploy.sh` (scp).
+- `eddie_gpg_2026.key`: OpenPGP **secret** key for `apt@eddie.website`.
+- `eddie_gpg_2026.passphrase`: passphrase for the secret key.
 
 These are the only files to back up; they are static and must never be
 committed. The key is imported into the container's throwaway gpg keyring at

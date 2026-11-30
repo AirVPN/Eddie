@@ -42,6 +42,19 @@ using namespace redi; // related to pstream.h
 #include "../../../dependencies/NlohmannJSON/json.hpp"
 using json = nlohmann::json;
 
+// Stop request from SIGTERM, and the client socket the handler shuts down to end a blocking read of the main loop
+// (-1 when no client). The handler only does async-signal-safe work: the flag, an atomic load, shutdown().
+static volatile sig_atomic_t s_stopRequested = 0;
+static std::atomic<int> s_ipcClientSocket(-1);
+
+static void SignalStopRequest(int)
+{
+	s_stopRequested = 1;
+	int s = s_ipcClientSocket.load();
+	if (s >= 0)
+		shutdown(s, SHUT_RDWR);
+}
+
 // --------------------------
 // Virtual
 // --------------------------
@@ -74,17 +87,15 @@ void IPosix::Do(const std::string& commandId, const std::string& command, std::m
 		{
 			std::string signal = params["signal"];
 
-			if (m_keypair.find("openvpn_pid_" + id) != m_keypair.end())
-			{
-				pid_t pid = std::atoi(m_keypair["openvpn_pid_" + id].c_str());
-				KillProcess(signal, pid);				
-			}
+			pid_t pid = ProcessFind("openvpn_pid_" + id);
+			if (pid != 0)
+				KillProcess(signal, pid);
 		}
 		else if (action == "start")
 		{
 			std::string path = FsLocateExecutable("openvpn", true, true);
 
-			std::string checkResult = CheckValidOpenVpnConfigContent(params["config"]);
+			std::string checkResult = CheckValidOpenVpnConfigContent(params["config"], ClientFilesList(id));
 			if (checkResult != "")
 			{
 				ThrowException("Not supported OpenVPN config: " + checkResult);
@@ -122,7 +133,8 @@ void IPosix::Do(const std::string& commandId, const std::string& command, std::m
 				char buf[1024 * 32];
 				std::streamsize n;
 
-				m_keypair["openvpn_pid_" + id] = std::to_string(child.pid());
+				if (ProcessRegister("openvpn_pid_" + id, child.pid()) == false)
+					KillProcess("sigint", child.pid()); // client already disconnected
 				ReplyCommand(commandId, "procid:" + std::to_string(child.pid()));
 
 				bool finished[2] = { false, false };
@@ -161,7 +173,7 @@ void IPosix::Do(const std::string& commandId, const std::string& command, std::m
 					Sleep(100); // 0.1 secs. TODO: Search for alternative...
 				}
 
-				m_keypair.erase("openvpn_pid_" + id);
+				ProcessUnregister("openvpn_pid_" + id);
 
 				child.close();
 				int status = child.rdbuf()->status();
@@ -190,11 +202,9 @@ void IPosix::Do(const std::string& commandId, const std::string& command, std::m
 		{
 			std::string signal = params["signal"];
 
-			if (m_keypair.find("hummingbird_pid_" + id) != m_keypair.end())
-			{
-				pid_t pid = std::atoi(m_keypair["hummingbird_pid_" + id].c_str());
+			pid_t pid = ProcessFind("hummingbird_pid_" + id);
+			if (pid != 0)
 				KillProcess(signal, pid);
-			}
 		}
 		else if (action == "start")
 		{
@@ -204,7 +214,7 @@ void IPosix::Do(const std::string& commandId, const std::string& command, std::m
 			if (FsFileExists("/etc/airvpn/hummingbird.lock"))
 				FsFileDelete("/etc/airvpn/hummingbird.lock");
 
-			std::string checkResult = CheckValidOpenVpnConfigContent(params["config"]);
+			std::string checkResult = CheckValidOpenVpnConfigContent(params["config"], ClientFilesList(id));
 			if (checkResult != "")
 			{
 				ThrowException("Not supported Hummingbird config: " + checkResult);
@@ -240,7 +250,8 @@ void IPosix::Do(const std::string& commandId, const std::string& command, std::m
 				char buf[1024 * 32];
 				std::streamsize n;
 
-				m_keypair["hummingbird_pid_" + id] = std::to_string(child.pid());
+				if (ProcessRegister("hummingbird_pid_" + id, child.pid()) == false)
+					KillProcess("sigint", child.pid()); // client already disconnected
 				ReplyCommand(commandId, "procid:" + std::to_string(child.pid()));
 
 				bool finished[2] = { false, false };
@@ -279,7 +290,7 @@ void IPosix::Do(const std::string& commandId, const std::string& command, std::m
 					Sleep(100); // 0.1 secs. TOFIX: alternative?
 				}
 
-				m_keypair.erase("hummingbird_pid_" + id);
+				ProcessUnregister("hummingbird_pid_" + id);
 
 				child.close();
 				int status = child.rdbuf()->status();
@@ -305,18 +316,20 @@ void IPosix::Do(const std::string& commandId, const std::string& command, std::m
 	}
 }
 
-void IPosix::AddTorCookiePaths(const std::string& torPath, const std::string& username, std::vector<std::string>& result)
+bool IPosix::IsStopRequested()
 {
-	if (torPath != "") // TorBrowser
-	{
-		std::string path = FsFileGetDirectory(torPath) + "/../Data/Tor/control_auth_cookie";
-		result.push_back(path);
-	}
+	return (s_stopRequested != 0);
+}
 
-	result.push_back("/var/run/tor/control.authcookie");
-	result.push_back("/var/lib/tor/control_auth_cookie");
-	result.push_back("/run/tor/control.authcookie"); // Default Ubuntu 20.04.1 LTS tor from official repo
-	result.push_back("/run/tor/control_auth_cookie"); // Variant of above
+void IPosix::StopSignalInstall()
+{
+	// SA_RESTART: a command thread that receives the signal resumes its system call.
+	struct sigaction action;
+	memset(&action, 0, sizeof(action));
+	action.sa_handler = SignalStopRequest;
+	sigemptyset(&action.sa_mask);
+	action.sa_flags = SA_RESTART;
+	sigaction(SIGTERM, &action, NULL);
 }
 
 // --------------------------
@@ -362,14 +375,9 @@ pid_t IPosix::GetParentProcessId(pid_t pid)
 	return atoi(ppidS.c_str());
 }
 
-pid_t IPosix::GetProcessIdOfName(const std::string& name)
+bool IPosix::IsSuperUserId(const std::string& userId)
 {
-	// TOFIX - Find a method without exec
-	ExecResult pidofResult = ExecEx(FsLocateExecutable("pidof"), { name });
-	if (pidofResult.exit == 0)
-		return atoi(pidofResult.out.c_str());
-	else
-		return 0;
+	return (userId == "0");
 }
 
 void IPosix::KillProcess(const std::string& signal, pid_t pid)
@@ -419,7 +427,9 @@ std::string IPosix::GetWorkingDirOfProcessId(pid_t pid)
 		return "";
 
 	char resolvedPath[PATH_MAX];
-	size_t result = readlink(procPath.c_str(), resolvedPath, PATH_MAX - 1);
+	ssize_t result = readlink(procPath.c_str(), resolvedPath, PATH_MAX - 1);
+	if (result < 0)
+		return "";
 	resolvedPath[result] = 0;
 	return std::string(resolvedPath);
 }
@@ -636,7 +646,7 @@ bool IPosix::FsFileCopy(const std::string& source, const std::string& destinatio
     close(sourceHandle);
     close(destHandle);
 
-	return true;
+	return (bytesRead == 0);
 }
 
 std::string IPosix::FsFileReadText(const std::string& path)
@@ -653,12 +663,17 @@ std::vector<char> IPosix::FsFileReadBytes(const std::string& path)
 	// Note: This don't work with a /proc/x/cmdline
 
 	std::ifstream ifs(path.c_str(), std::ios::binary | std::ios::ate);
+	if (!ifs)
+		return std::vector<char>();
 	std::ifstream::pos_type pos = ifs.tellg();
+	if (pos < 0)
+		return std::vector<char>();
 
-	std::vector<char>  result(pos);
+	std::vector<char> result(static_cast<size_t>(pos));
 
 	ifs.seekg(0, std::ios::beg);
-	ifs.read(&result[0], pos);
+	if ((pos > 0) && (!ifs.read(&result[0], pos)))
+		return std::vector<char>();
 
 	return result;
 }
@@ -801,34 +816,7 @@ bool IPosix::FsDirectoryEnsureRootOnly(std::string path)
 
 bool IPosix::FsDirectoryIsRootOnly(std::string path)
 {
-	struct stat st;
-	memset(&st, 0, sizeof(struct stat));
-	if (stat(path.c_str(), &st) != 0)
-	{
-		return false; // Not found
-	}
-
-	if (S_ISDIR(st.st_mode) == 0)
-	{
-		return false; // Not a directory
-	}
-
-	if (st.st_uid != 0)
-	{
-		return false; // Not owned by root
-	}
-
-	if ((st.st_mode & S_IWGRP) != 0)
-	{
-		return false; // Writable by group
-	}
-
-	if ((st.st_mode & S_IWOTH) != 0)
-	{
-		return false; // Writable by other
-	}
-
-	return true;
+	return CheckDirectoryRootOnlyIssues(path).empty();
 }
 
 bool IPosix::SocketIsValid(HSOCKET s)
@@ -867,8 +855,9 @@ void IPosix::TransportListen()
 {
 	// Socket lives in a root-owned runtime directory (0755): other users can traverse it but cannot
 	// create files there, which removes the /tmp squatting/race surface.
-	// Mode 0666 lets any local user connect by design (shared service): client authentication is
-	// enforced by the integrity gate in Main(), not by the socket mode or uid.
+	// Mode 0666 lets any local user connect: who may use the helper is decided in Main() (peer user
+	// authorization in service mode, client PID in spot mode, client gate), and a refused client must
+	// be able to connect to learn that it has to ask for a spot elevation.
 	std::string sockDir = GetIpcRuntimeDir();
 	if (FsDirectoryCreate(sockDir) == false)
 		ThrowException("Error on creating IPC directory " + sockDir);
@@ -903,7 +892,7 @@ void IPosix::TransportListen()
 		ThrowException("Error on binding socket (" + std::to_string(SocketGetLastErrorCode()) + ")");
 	}
 
-	chmod(m_ipcSockPath.c_str(), 0666); // any local user may connect (shared service); authenticated by the integrity gate, not the socket mode
+	chmod(m_ipcSockPath.c_str(), 0666); // any local user may connect; authorized in Main(), not by the socket mode
 
 	if (listen(m_ipcServer, 1) != 0) {
 		ThrowException("Error on listen socket (" + std::to_string(SocketGetLastErrorCode()) + ")");
@@ -953,6 +942,11 @@ bool IPosix::TransportAccept()
 	// Remove if nonblock is inherit
 	SocketBlockMode(m_ipcClient, true);
 
+	// A stop requested between accept() and this point found no socket to shut down.
+	s_ipcClientSocket = m_ipcClient;
+	if (s_stopRequested != 0)
+		shutdown(m_ipcClient, SHUT_RDWR);
+
 	return true;
 }
 
@@ -960,6 +954,15 @@ int IPosix::TransportGetClientProcessId()
 {
 	// Peer pid from kernel-attested socket credentials.
 	return GetSocketPeerPid(m_ipcClient);
+}
+
+std::string IPosix::TransportGetClientUserId()
+{
+	// Peer uid from kernel-attested socket credentials.
+	uid_t uid = 0;
+	if (GetSocketPeerUid(m_ipcClient, uid) == false)
+		return "";
+	return std::to_string((unsigned long)uid);
 }
 
 int IPosix::TransportRead(char* buffer, int maxLen)
@@ -974,6 +977,7 @@ int IPosix::TransportWrite(const char* buffer, int len)
 
 void IPosix::TransportClientClose()
 {
+	s_ipcClientSocket = -1;
 	SocketClose(m_ipcClient);
 	m_ipcClient = 0;
 }
@@ -1010,9 +1014,10 @@ bool IPosix::SystemWideDataSet(const std::string& key, const std::string& value)
 {
 	std::string path = SystemWideDataPath();
 
-	// The parent directory is not guaranteed to exist: /Library/PrivilegedHelperTools on macOS is
-	// created on demand when a privileged helper is installed. Without it every write here fails and
-	// the client gate later finds no integrity snapshot, rejecting every client.
+	// The parent directory is not guaranteed to exist: /var/lib/eddie-vpn on Linux is created by this
+	// helper, /Library/PrivilegedHelperTools on macOS is created on demand when a privileged helper is
+	// installed. Without it every write here fails and the client gate later finds no integrity
+	// snapshot, rejecting every client.
 	std::string dir = FsFileGetDirectory(path);
 	if ((dir != "") && (FsDirectoryCreate(dir) == false))
 		return false;
@@ -1035,26 +1040,11 @@ bool IPosix::SystemWideDataSet(const std::string& key, const std::string& value)
 
 	j[key] = value;
 
-	std::ofstream outFile(path);
-	if (outFile.is_open()) 
+	try
 	{
-		try 
-		{
-			outFile << j.dump(4);
-
-			if (FsFileEnsureRootOnly(path) == false)
-				return false;
-		}
-		catch (...) 
-		{
-			outFile.close();
-			return false;
-		}
-		outFile.close();
-
-		return true;
+		return SystemWideDataWrite(path, j.dump(4));
 	}
-	else 
+	catch (...)
 	{
 		return false;
 	}
@@ -1136,22 +1126,11 @@ bool IPosix::SystemWideDataDel(const std::string& key)
 		}
 		else
 		{
-			std::ofstream outFile(path);
-			if (outFile.is_open()) 
+			try
 			{
-				try 
-				{
-					outFile << j.dump(4);
-				}
-				catch (...) 
-				{
-					outFile.close();
-					return false;
-				}
-				outFile.close();
-				return true;
+				return SystemWideDataWrite(path, j.dump(4));
 			}
-			else 
+			catch (...)
 			{
 				return false;
 			}
@@ -1166,6 +1145,48 @@ bool IPosix::SystemWideDataDel(const std::string& key)
 bool IPosix::SystemWideDataClean()
 {
 	return FsFileDelete(SystemWideDataPath());
+}
+
+bool IPosix::SystemWideDataWrite(const std::string& path, const std::string& content)
+{
+	// The directory is root-only (/var/lib/eddie-vpn, /Library/PrivilegedHelperTools): nobody else can create the temporary file.
+	std::string pathTmp = path + ".tmp";
+	unlink(pathTmp.c_str());
+
+	int fd = open(pathTmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return false;
+
+	bool ok = true;
+	size_t written = 0;
+	while (written < content.length())
+	{
+		ssize_t n = write(fd, content.data() + written, content.length() - written);
+		if (n < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			ok = false;
+			break;
+		}
+		written += (size_t)n;
+	}
+
+	if ((ok) && (fsync(fd) != 0))
+		ok = false;
+	if (close(fd) != 0)
+		ok = false;
+
+	if ((ok) && (FsFileEnsureRootOnly(pathTmp) == false))
+		ok = false;
+
+	if ((ok) && (rename(pathTmp.c_str(), path.c_str()) != 0))
+		ok = false;
+
+	if (ok == false)
+		unlink(pathTmp.c_str());
+
+	return ok;
 }
 
 std::string IPosix::CheckExecutablePathPermissions(const std::string& path)
@@ -1197,7 +1218,7 @@ std::string IPosix::CheckExecutablePathPermissions(const std::string& path)
 
 				if ((st.st_mode & S_IWGRP) != 0)
 				{
-					issues += "Writable by group";
+					issues += "Writable by group;";
 				}
 
 				if ((st.st_mode & S_IWOTH) != 0)
@@ -1206,6 +1227,54 @@ std::string IPosix::CheckExecutablePathPermissions(const std::string& path)
 				}
 			}
 		}
+	}
+
+	return issues;
+}
+
+std::string IPosix::CheckDirectoryRootOnlyIssues(const std::string& path)
+{
+	struct stat st;
+	memset(&st, 0, sizeof(struct stat));
+	if (stat(path.c_str(), &st) != 0)
+		return "Not found;";
+
+	if (S_ISDIR(st.st_mode) == 0)
+		return "Not a directory;";
+
+	std::string issues = "";
+
+	if (st.st_uid != 0)
+		issues += "Not owned by root;";
+
+	if ((st.st_mode & S_IWGRP) != 0)
+		issues += "Writable by group;";
+
+	if ((st.st_mode & S_IWOTH) != 0)
+		issues += "Writable by other;";
+
+	return issues;
+}
+
+std::string IPosix::CheckInPlaceIssues(const std::string& path)
+{
+	// The file and its folder are judged by CanUseDirectPath (owner root, no write for group and others). Here the
+	// folders above: who can write one of them can rename the folder below it and put another in its place.
+	std::string issues = "";
+	std::string dir = FsFileGetDirectory(path);
+	while (dir != "/")
+	{
+		std::string parent = FsFileGetDirectory(dir);
+		if (parent == dir)
+			break;
+		if (parent == "")
+			parent = "/";
+
+		std::string parentIssues = CheckDirectoryRootOnlyIssues(parent);
+		if (parentIssues != "")
+			issues += parent + ": " + parentIssues;
+
+		dir = parent;
 	}
 
 	return issues;

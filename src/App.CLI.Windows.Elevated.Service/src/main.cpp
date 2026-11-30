@@ -25,7 +25,6 @@
 #include <sstream>
 #include <algorithm>
 
-#include "../../../dependencies/sha256/sha256.h"
 
 SERVICE_STATUS        g_ServiceStatus = { 0 };
 SERVICE_STATUS_HANDLE g_StatusHandle = NULL;
@@ -51,189 +50,6 @@ void LogDebug(const std::wstring& msg)
 		fclose(f);
 	}
 	*/
-}
-
-const std::string FsPathSeparator = "\\";
-
-std::string StringToLower(const std::string& s)
-{
-	std::string result = s;
-	std::transform(result.begin(), result.end(), result.begin(), ::tolower);
-	return result;
-}
-
-bool StringStartsWith(const std::string& s, const std::string& f)
-{
-	size_t pos = s.find(f);
-	return (pos == 0);
-}
-
-bool StringEndsWith(const std::string& s, const std::string& f)
-{
-	return(s.size() >= f.size() && s.compare(s.size() - f.size(), f.size(), f) == 0);
-}
-
-bool StringContain(const std::string& s, const std::string& f)
-{
-	return (s.find(f) != std::string::npos);
-}
-
-std::wstring StringUTF8ToWString(const std::string& str)
-{
-	if (str.empty()) return std::wstring();
-	int sizeNeeded = MultiByteToWideChar(CP_UTF8, 0, &str[0], (int)str.size(), NULL, 0);
-	std::wstring wstrTo(sizeNeeded, 0);
-	MultiByteToWideChar(CP_UTF8, 0, &str[0], (int)str.size(), &wstrTo[0], sizeNeeded);
-	return wstrTo;
-}
-
-std::string StringWStringToUTF8(const std::wstring& wstr)
-{
-	if (wstr.empty()) return std::string();
-	int sizeNeeded = WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), NULL, 0, NULL, NULL);
-	std::string strTo(sizeNeeded, 0);
-	WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), &strTo[0], sizeNeeded, NULL, NULL);
-	return strTo;
-}
-
-bool FsFileExists(const std::string& path)
-{
-	if (path == "")
-		return false;
-
-	std::wstring pathW(StringUTF8ToWString(path));
-	DWORD fileAttributes = GetFileAttributes(pathW.c_str());
-	return (fileAttributes != INVALID_FILE_ATTRIBUTES) && !(fileAttributes & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-std::string FsFileGetExtension(const std::string& path)
-{
-	std::string ext = "";
-	std::string::size_type extPos = path.rfind('.');
-	if (extPos != std::string::npos)
-		ext = StringToLower(path.substr(extPos + 1));
-	return ext;
-}
-
-bool FsFileIsExecutable(std::string path)
-{
-	if (FsFileExists(path) == false)
-		return false;
-	std::string ext = FsFileGetExtension(path);
-	return (ext == "exe" || ext == "msi" || ext == "bat" || ext == "ps1" || ext == "cmd" || ext == "com");
-}
-
-std::string FsFileGetDirectory(const std::string& path)
-{
-	return path.substr(0, path.find_last_of("/\\"));
-}
-
-std::vector<std::string> FsFilesInPath(const std::string& path)
-{
-	std::vector<std::string> files;
-
-	std::string pathU = path;
-
-	pathU += FsPathSeparator + "*.*";
-
-	std::wstring pathW(StringUTF8ToWString(pathU));
-
-	WIN32_FIND_DATAW ffd;
-	HANDLE hFind = INVALID_HANDLE_VALUE;
-	hFind = FindFirstFileW(pathW.c_str(), &ffd);
-	if (INVALID_HANDLE_VALUE == hFind)
-		return files;
-
-	do
-	{
-		std::wstring fileW = ffd.cFileName;
-		std::string file = StringWStringToUTF8(fileW);
-		if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-			continue;
-		files.push_back(file);
-
-	} while (FindNextFile(hFind, &ffd) != 0);
-
-	return files;
-}
-
-std::string FsFileSHA256Sum(const std::string& path)
-{
-	std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-	std::ifstream::pos_type pos = ifs.tellg();
-
-	std::vector<char> buf((const unsigned int)pos);
-
-	ifs.seekg(0, std::ios::beg);
-	if (pos > 0)
-		ifs.read(&buf[0], pos);
-
-	sha256_context ctx;
-	sha256_starts(&ctx);
-	sha256_update(&ctx, (unsigned char*)buf.data(), (unsigned long)buf.size());
-	unsigned char sha256sum[32];
-	sha256_finish(&ctx, sha256sum);
-
-	const char hex_chars[] = "0123456789abcdef";
-	std::string result;
-	for (size_t i = 0; i < sizeof(sha256sum); ++i) {
-		result.push_back(hex_chars[(sha256sum[i] >> 4) & 0x0F]);
-		result.push_back(hex_chars[sha256sum[i] & 0x0F]);
-	}
-
-	return result;
-}
-
-std::string SystemWideDataGet(const std::string& key, const std::string& def)
-{
-	std::wstring keyW = StringUTF8ToWString(key);
-	HKEY hKey;
-	wchar_t buffer[256*256];
-	DWORD bufferSize = sizeof(buffer);
-
-	if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Eddie-VPN", 0, KEY_READ, &hKey) != ERROR_SUCCESS)
-		return def;
-	bool result = (RegQueryValueEx(hKey, keyW.c_str(), NULL, NULL, reinterpret_cast<BYTE*>(buffer), &bufferSize) == ERROR_SUCCESS);
-	RegCloseKey(hKey);
-	if (result)
-		return StringWStringToUTF8(std::wstring(buffer));
-	else
-		return def;
-}
-
-std::string IntegrityCheckBuild(const std::string elevatedPath)
-{
-	std::string output;
-	std::string checkPath = FsFileGetDirectory(elevatedPath);
-	std::vector<std::string> files = FsFilesInPath(checkPath);
-	std::sort(files.begin(), files.end());
-	for (std::vector<std::string>::const_iterator i = files.begin(); i != files.end(); ++i)
-	{
-		std::string file = *i;
-		std::string filePathFull = checkPath + FsPathSeparator + file;
-
-		std::string ext = "";
-		std::string::size_type extPos = file.rfind('.');
-
-		if (extPos != std::string::npos)
-			ext = StringToLower(file.substr(extPos + 1));
-
-		bool include = ((FsFileIsExecutable(filePathFull)) || (StringEndsWith(file, ".dll")) || (StringEndsWith(file, ".dylib")) || (StringEndsWith(file, ".so")) || (StringContain(file, ".so.")));
-
-		if (StringStartsWith(file, "System.")) include = false; // Hack, dotnet7, avoid a lots of intermediary files
-
-		if (include)
-		{
-			std::string sha256 = FsFileSHA256Sum(filePathFull);
-			output += sha256 + ";" + filePathFull + "\n";
-		}
-	}
-	return output;
-}
-
-std::string IntegrityCheckRead(const std::string mode)
-{	
-	return SystemWideDataGet("integrity_" + mode, "");
 }
 
 std::wstring ReadRegistryArg(const std::wstring& name)
@@ -346,10 +162,10 @@ VOID WINAPI ServiceMain(DWORD argc, LPTSTR* argv)
 			LogDebug(std::wstring(_T("ServiceMain: ReadArg::EddieArgs = ")) + args);
 			LogDebug(std::wstring(_T("ServiceMain: ReadArg::EddieElevatedPath = ")) + elevatedPath);
 			
-			std::string securityHashesStored = IntegrityCheckRead("service");
-			std::string securityHashesComputed = IntegrityCheckBuild(StringWStringToUTF8(elevatedPath));
-
-			if (securityHashesStored == securityHashesComputed)
+			// The helper named by the service configuration is in a folder only administrators can write: the
+			// folder of the installation, or the copy made when the service was installed from another folder
+			// (IBase::ServiceDirPrepare).
+			if (elevatedPath.empty() == false)
 			{
 				LogDebug(_T("ServiceMain: Create Process"));
 
@@ -384,7 +200,7 @@ VOID WINAPI ServiceMain(DWORD argc, LPTSTR* argv)
 			}
 			else
 			{
-				LogDebug(_T("ServiceMain: Check don't match."));
+				LogDebug(_T("ServiceMain: Helper path not set."));
 				ServiceDelete();
 			}
 		}

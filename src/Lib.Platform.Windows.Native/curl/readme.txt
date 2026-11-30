@@ -1,24 +1,28 @@
-Compile libcurl under VS2022
+Static libcurl for Lib.Platform.Windows.Native
 
-Latest: 8.2.1 2023/08/14
+Latest: 8.23.0 2026/11/03
 
-Download and extract curl-*.zip
+Download curl-*.zip and curl-*.zip.asc from https://curl.se/download/
+Verify the signature (key of Daniel Stenberg, https://daniel.haxx.se/mykey.asc)
+Extract the zip
 
-Open X64 Native Tools Command Prompt for VS 2022
-Goto winbuild subdir
-nmake /f Makefile.vc mode=static machine=x64 RTLIBCFG=static
+From a normal command prompt (the script sets up the Visual Studio environment):
+build_curl.bat x64 <curl source dir> <build dir x64>
+build_curl.bat x86 <curl source dir> <build dir x86>
 
-Open X86 Native Tools Command Prompt for VS 2022
-Goto winbuild subdir
-nmake /f Makefile.vc mode=static machine=x86 RTLIBCFG=static
+The configure step must print:
+-- Protocols: http https
+-- Enabled SSL backends: Schannel
+and Features must include NTLM and SSPI.
 
+Copy <curl source dir>\include\curl\*.h
+in \src\Lib.Platform.Windows.Native\curl\include\curl\
 
+Copy <build dir x64>\lib\libcurl.lib
+as \src\Lib.Platform.Windows.Native\curl\lib\x64\libcurl_a.lib
 
+Copy <build dir x86>\lib\libcurl.lib
+as \src\Lib.Platform.Windows.Native\curl\lib\x86\libcurl_a.lib
 
-Copy curl\builds\libcurl-vc-x86-release-static-ipv6-sspi-winssl\include
-in \src\Lib.Platform.Windows.Native\curl\
-Copy curl\builds\libcurl-vc-x86-release-static-ipv6-sspi-winssl-obj-lib\libcurl_a.lib
-in \src\Lib.Platform.Windows.Native\curl\lib\x86
-
-Copy curl\builds\libcurl-vc-x64-release-static-ipv6-sspi-winssl-obj-lib\libcurl_a.lib
-in \src\Lib.Platform.Windows.Native\curl\lib\x64
+System libraries required by libcurl are listed in <build dir>\libcurl.pc (Libs.private),
+and must match the #pragma comment(lib, ...) lines in src\main.cpp.

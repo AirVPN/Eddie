@@ -54,7 +54,23 @@ namespace Eddie.Platform.Linux
 			m_supportIPv4 = (result.IndexOfInv("ipv4;") != -1);
 			m_supportIPv6 = (result.IndexOfInv("ipv6;") != -1);
 
-			return ((m_supportIPv4) || (m_supportIPv6));
+			if ((m_supportIPv4 == false) && (m_supportIPv6 == false))
+				return false;
+
+			// The mode is not used when it cannot lock an IP family the system has.
+			string layerNotLocked = "";
+			if ((m_supportIPv4 == false) && (Platform.Instance.GetSupportIPv4()))
+				layerNotLocked = "IPv4";
+			else if ((m_supportIPv6 == false) && (Platform.Instance.GetSupportIPv6()))
+				layerNotLocked = "IPv6";
+
+			if (layerNotLocked != "")
+			{
+				Engine.Instance.Logs.Log(LogType.Verbose, LanguageManager.GetText(LanguageItems.NetworkLockLinuxModeNotComplete, GetName(), layerNotLocked));
+				return false;
+			}
+
+			return true;
 		}
 
 		public override void Init()
@@ -122,6 +138,14 @@ namespace Eddie.Platform.Linux
 							rulesIPv4.AppendLine("-A INPUT -s 192.168.0.0/16 -d 192.168.0.0/16 -j ACCEPT");
 							rulesIPv4.AppendLine("-A INPUT -s 10.0.0.0/8 -d 10.0.0.0/8 -j ACCEPT");
 							rulesIPv4.AppendLine("-A INPUT -s 172.16.0.0/12 -d 172.16.0.0/12 -j ACCEPT");
+
+							// Multicast and broadcast from private networks (service discovery announcements and responses, e.g. mDNS, SSDP)
+							rulesIPv4.AppendLine("-A INPUT -s 192.168.0.0/16 -d 224.0.0.0/4 -j ACCEPT");
+							rulesIPv4.AppendLine("-A INPUT -s 10.0.0.0/8 -d 224.0.0.0/4 -j ACCEPT");
+							rulesIPv4.AppendLine("-A INPUT -s 172.16.0.0/12 -d 224.0.0.0/4 -j ACCEPT");
+							rulesIPv4.AppendLine("-A INPUT -s 192.168.0.0/16 -d 255.255.255.255/32 -j ACCEPT");
+							rulesIPv4.AppendLine("-A INPUT -s 10.0.0.0/8 -d 255.255.255.255/32 -j ACCEPT");
+							rulesIPv4.AppendLine("-A INPUT -s 172.16.0.0/12 -d 255.255.255.255/32 -j ACCEPT");
 						}
 
 						if (Engine.Instance.ProfileOptions.GetBool("netlock.allow_ping"))
@@ -278,7 +302,7 @@ namespace Eddie.Platform.Linux
 						if (Engine.Instance.ProfileOptions.GetBool("netlock.allow_private"))
 						{
 							rulesIPv6.AppendLine("-A INPUT -s fe80::/10 -d fe80::/10 -j ACCEPT");
-							rulesIPv6.AppendLine("-A INPUT -s ff00::/8 -d ff00::/8 -j ACCEPT");
+							rulesIPv6.AppendLine("-A INPUT -s fe80::/10 -d ff00::/8 -j ACCEPT");
 							rulesIPv6.AppendLine("-A INPUT -s fc00::/7 -d fc00::/7 -j ACCEPT");
 						}
 
@@ -343,7 +367,7 @@ namespace Eddie.Platform.Linux
 						if (Engine.Instance.ProfileOptions.GetBool("netlock.allow_private"))
 						{
 							rulesIPv6.AppendLine("-A OUTPUT -s fe80::/10 -d fe80::/10 -j ACCEPT");
-							rulesIPv6.AppendLine("-A OUTPUT -s ff00::/8 -d ff00::/8 -j ACCEPT");
+							rulesIPv6.AppendLine("-A OUTPUT -s fe80::/10 -d ff00::/8 -j ACCEPT");
 							rulesIPv6.AppendLine("-A OUTPUT -s fc00::/7 -d fc00::/7 -j ACCEPT");
 						}
 

@@ -18,6 +18,7 @@
 
 using System;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
 
 #pragma warning disable CA1416 // Windows only
@@ -32,10 +33,15 @@ namespace Eddie.Forms.Skin
 
 		public bool MinimizeInTray = false;
 
+		private bool m_layoutKeepSaved = false; // saved layout not applied as is at startup: written back at exit unless the window was moved or resized
+		private Rectangle m_layoutSavedBounds;
+		private Rectangle m_layoutAppliedBounds;
+
 		public SkinForm()
 		{
 			if (SkinUtilsCore.IsUnix())
 			{
+				MinimumSize = new Size(160, 100); // explicit positive minimum: without it Mono publishes a negative WM_NORMAL_HINTS min height
 				this.HandleCreated += (sender, ex) => Mono.XWindowManagers.SetWmClass(InternalName, InternalName, this.Handle);
 			}
 		}
@@ -114,60 +120,133 @@ namespace Eddie.Forms.Skin
 			if (this.WindowState != FormWindowState.Normal)
 				R = this.RestoreBounds;
 
-			output += Convert.ToString(R.X) + ",";
-			output += Convert.ToString(R.Y) + ",";
-			/* 
+			// Saved layout not applied as is at startup (moved on screen or resized): written back unless the window was moved or resized.
+			if (m_layoutKeepSaved)
+			{
+				if (R == m_layoutAppliedBounds)
+					R = m_layoutSavedBounds;
+				else
+					m_layoutKeepSaved = false;
+			}
+
+			output += R.X.ToString(CultureInfo.InvariantCulture) + ",";
+			output += R.Y.ToString(CultureInfo.InvariantCulture) + ",";
+			/*
 			output += Convert.ToString(ClientSize.Width) + ",";
 			output += Convert.ToString(ClientSize.Height);
             */
 			// 2.11.4
-			output += Convert.ToString(R.Width) + ",";
-			output += Convert.ToString(R.Height);
+			output += R.Width.ToString(CultureInfo.InvariantCulture) + ",";
+			output += R.Height.ToString(CultureInfo.InvariantCulture);
 
 			return output;
 		}
 
-		public void SetFormLayout(string v, bool forceMinimized, bool forceMaximized, Size defaultSize)
+		// Parses "visible,state,x,y,width,height" as written by GetFormLayout (invariant culture; versions up to
+		// 2.27.2 wrote the numbers in the current culture). False when malformed or out of range.
+		private static bool ParseFormLayout(string v, out string state, out Rectangle bounds)
 		{
-			if (v == "")
-			{
-				v = "";
-				v += "1" + ",";
-				v += "n,";
-				v += (Screen.PrimaryScreen.WorkingArea.Width / 2 - defaultSize.Width / 2).ToString() + ",";
-				v += (Screen.PrimaryScreen.WorkingArea.Height / 2 - defaultSize.Height / 2).ToString() + ",";
-				v += defaultSize.Width.ToString() + ",";
-				v += defaultSize.Height.ToString();
-			}
+			state = "n";
+			bounds = Rectangle.Empty;
 
 			string[] fields = v.Split(',');
 			if (fields.Length != 6)
-				return;
+				return false;
 
-			Screen scrn = Screen.FromControl(this);
-			if (scrn == null)
-				scrn = Screen.PrimaryScreen;
-			int deskHeight = SystemInformation.VirtualScreen.Height;
-			int deskWidth = SystemInformation.VirtualScreen.Width;
+			int[] values = new int[4];
+			for (int i = 0; i < 4; i++)
+			{
+				if ((int.TryParse(fields[i + 2], NumberStyles.Integer, CultureInfo.InvariantCulture, out values[i]) == false) &&
+					(int.TryParse(fields[i + 2], NumberStyles.Integer, CultureInfo.CurrentCulture, out values[i]) == false))
+					return false;
+				if ((values[i] < -100000) || (values[i] > 100000))
+					return false;
+			}
 
-			String state = fields[1];
-			int l = Convert.ToInt32(fields[2]);
-			int t = Convert.ToInt32(fields[3]);
-			int w = Convert.ToInt32(fields[4]);
-			int h = Convert.ToInt32(fields[5]);
+			if ((fields[1] == "m") || (fields[1] == "M"))
+				state = fields[1];
+			bounds = new Rectangle(values[0], values[1], values[2], values[3]);
+			return true;
+		}
 
-			if (l < 0)
-				l = 0;
-			if (t < 0)
-				t = 0;
-			if (w < 50)
-				w = 50;
-			if (h < 50)
-				h = 50;
-			if (l + w > deskWidth)
-				l = deskWidth - w;
-			if (t + h > deskHeight)
-				t = deskHeight - h;
+		// Window bounds for a saved layout: size at least minimumSize, inside the bounding rectangle of all monitors
+		// (desk, which can start left of or above the primary screen), and the title bar on the working area of a
+		// screen; otherwise centered on the primary screen working area, size reduced to fit.
+		private static Rectangle GetFormLayoutBounds(Rectangle saved, Size minimumSize, Rectangle desk, Rectangle[] screenAreas, Rectangle primaryArea)
+		{
+			int l = saved.X;
+			int t = saved.Y;
+			int w = Math.Max(saved.Width, Math.Max(50, minimumSize.Width));
+			int h = Math.Max(saved.Height, Math.Max(50, minimumSize.Height));
+
+			if ((desk.Width > 0) && (desk.Height > 0))
+			{
+				w = Math.Min(w, desk.Width);
+				h = Math.Min(h, desk.Height);
+				if (l + w > desk.Right)
+					l = desk.Right - w;
+				if (l < desk.Left)
+					l = desk.Left;
+				if (t + h > desk.Bottom)
+					t = desk.Bottom - h;
+				if (t < desk.Top)
+					t = desk.Top;
+			}
+
+			// At least half of the title bar height on one screen: a title bar split between two
+			// adjacent screens always passes.
+			int titleHeight = Math.Min(h, 30);
+			Rectangle titleBar = new Rectangle(l, t, w, titleHeight);
+			bool onScreen = false;
+			foreach (Rectangle area in screenAreas)
+			{
+				Rectangle part = Rectangle.Intersect(area, titleBar);
+				if ((part.Width >= Math.Min(100, w)) && (part.Height >= titleHeight / 2))
+				{
+					onScreen = true;
+					break;
+				}
+			}
+			if (onScreen == false)
+			{
+				w = Math.Min(w, primaryArea.Width);
+				h = Math.Min(h, primaryArea.Height);
+				l = primaryArea.Left + (primaryArea.Width - w) / 2;
+				t = primaryArea.Top + (primaryArea.Height - h) / 2;
+			}
+
+			return new Rectangle(l, t, w, h);
+		}
+
+		private static Rectangle GetScreenArea(Screen screen)
+		{
+			// Working area, or the screen bounds when the platform reports an empty working area.
+			Rectangle area = screen.WorkingArea;
+			if ((area.Width <= 0) || (area.Height <= 0))
+				area = screen.Bounds;
+			return area;
+		}
+
+		public void SetFormLayout(string v, bool forceMinimized, bool forceMaximized, Size defaultSize)
+		{
+			Rectangle primaryArea = GetScreenArea(Screen.PrimaryScreen);
+
+			// First run or malformed value: default size centered on the primary screen working area.
+			string state = "n";
+			Rectangle saved = Rectangle.Empty;
+			bool haveSaved = ((v != "") && ParseFormLayout(v, out state, out saved));
+			if (haveSaved == false)
+			{
+				state = "n";
+				saved = new Rectangle(primaryArea.Left + (primaryArea.Width - defaultSize.Width) / 2, primaryArea.Top + (primaryArea.Height - defaultSize.Height) / 2, defaultSize.Width, defaultSize.Height);
+			}
+
+			Screen[] screens = Screen.AllScreens;
+			Rectangle[] screenAreas = new Rectangle[screens.Length];
+			for (int i = 0; i < screens.Length; i++)
+				screenAreas[i] = GetScreenArea(screens[i]);
+
+			Rectangle bounds = GetFormLayoutBounds(saved, MinimumSize, SystemInformation.VirtualScreen, screenAreas, primaryArea);
 
 			this.StartPosition = FormStartPosition.Manual;
 
@@ -177,7 +256,13 @@ namespace Eddie.Forms.Skin
 				this.Visible = true;
 			}
 
-			this.Bounds = new Rectangle(l, t, w, h);
+			this.Bounds = bounds;
+
+			// A saved position or size that cannot be applied as is (display setup changed, monitor asleep) stays
+			// in the profile until the user moves or resizes the window.
+			m_layoutKeepSaved = (haveSaved && (bounds != saved));
+			m_layoutSavedBounds = saved;
+			m_layoutAppliedBounds = (this.WindowState == FormWindowState.Normal) ? this.Bounds : this.RestoreBounds;
 
 			if (forceMinimized)
 				state = "m";

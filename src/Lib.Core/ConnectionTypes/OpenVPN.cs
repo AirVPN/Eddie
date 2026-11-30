@@ -49,9 +49,6 @@ namespace Eddie.Core.ConnectionTypes
 		protected IpAddress m_networkLockEndpointIP = null;
 		private bool m_sshKeyLoadFailed = false;
 
-		// TEMP ticket 317173: once per process — remove with LogSshKeyLoadFailureDiagnostics
-		private static bool s_sshKeyLoadDiagLogged = false;
-
 		public string Transport = "";
 		public int TransportSshLocalPort = 0;
 		public int TransportSshPortDestination = 0;
@@ -596,6 +593,10 @@ namespace Eddie.Core.ConnectionTypes
 				if (message.Contains("win_trigger_event: WriteConsoleInput"))
 					log = false;
 
+				// macOS: OpenVPN deletes an address from the utun it has just opened, which has none yet.
+				if (message.Contains("ifconfig: ioctl (SIOCDIFADDR): Can't assign requested address"))
+					log = false;
+
 				// If ncp-disable is used, this warnings are useless.
 				if ((message.Contains("WARNING: 'cipher' is used inconsistently")) && (m_configWithPush.ExistsDirective("ncp-disable")))
 					log = false;
@@ -842,7 +843,7 @@ namespace Eddie.Core.ConnectionTypes
 
 				if (Platform.Instance.IsWindowsSystem())
 				{
-					// Workaround (2018/01/28) for this bug: https://airvpn.org/topic/25139-why-exists-pull-filter-ignore-dhcp-option-dns6/
+					// Workaround (2018/01/28) for an OpenVPN bug: an on-link route on the IPv6 range of the VPN.
 					if (message.IndexOfInv("metric 0") != -1) // To catch only one, the main
 					{
 						IpAddress ipv6rangeIp = new IpAddress(message.RegExMatchOne("add_route_ipv6\\((.*?)\\s"));
@@ -950,6 +951,10 @@ namespace Eddie.Core.ConnectionTypes
 				{
 					VpnStartProcess();
 				}
+
+				// stunnel, when the OpenSSL libraries it finds are not the version it was compiled with.
+				if ((message.Contains("Compiled with OpenSSL")) || ((message.Contains("Running")) && (message.Contains("with OpenSSL"))) || (message.Contains("Update OpenSSL shared libraries or rebuild stunnel")))
+					log = false;
 
 				if (log)
 					Engine.Instance.Logs.Log(LogType.Verbose, source + " > " + message);
@@ -1120,11 +1125,7 @@ namespace Eddie.Core.ConnectionTypes
 		protected void DumpConfigToLog()
 		{
 			string t = "-- Start OpenVPN config dump\n" + ExportConfigPush() + "\n-- End OpenVPN config dump";
-			t = Regex.Replace(t, "<ca>(.*?)</ca>", "<ca>omissis</ca>", RegexOptions.Singleline);
-			t = Regex.Replace(t, "<key>(.*?)</key>", "<key>omissis</key>", RegexOptions.Singleline);
-			t = Regex.Replace(t, "<cert>(.*?)</cert>", "<cert>omissis</cert>", RegexOptions.Singleline);
-			t = Regex.Replace(t, "<tls-auth>(.*?)</tls-auth>", "<tls-auth>omissis</tls-auth>", RegexOptions.Singleline);
-			t = Regex.Replace(t, "<tls-crypt>(.*?)</tls-crypt>", "<tls-crypt>omissis</tls-crypt>", RegexOptions.Singleline);
+			t = Regex.Replace(t, "<(?!connection>)([a-z0-9-]+)>(.*?)</\\1>", "<$1>omissis</$1>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
 			Engine.Instance.Logs.Log(LogType.Verbose, t);
 		}
 
@@ -1146,8 +1147,6 @@ namespace Eddie.Core.ConnectionTypes
 			m_elevatedCommand.Parameters["command"] = "openvpn";
 			m_elevatedCommand.Parameters["action"] = "start";
 			m_elevatedCommand.Parameters["id"] = Id;
-			// Intentional: full config body over IPC; elevated validates and writes a root-only runtime file.
-			m_elevatedCommand.Parameters["config"] = m_configStartup.Build();
 			OverrideElevatedCommandParameters();
 
 			m_elevatedCommand.ExceptionEvent += delegate (Elevated.Command cmd, string message)
@@ -1194,7 +1193,83 @@ namespace Eddie.Core.ConnectionTypes
 				Session.AddLogEvent("Tunnel", "Error: " + line);
 			};
 
+			// Intentional: full config body over IPC; elevated validates and writes a root-only runtime file.
+			try
+			{
+				m_elevatedCommand.Parameters["config"] = FilesToElevated(m_configStartup.Build());
+			}
+			catch (Exception ex)
+			{
+				// Ends the command as a start refused by the elevated does.
+				m_elevatedCommand.Exception(ex.Message);
+				return;
+			}
+
 			m_elevatedCommand.DoASync();
+		}
+
+		// Files OpenVPN reads (certificates, keys, CRL, user and password of the VPN or of a proxy, key passphrase).
+		// The elevated accepts, in the directives that name one, only a file it wrote itself: each file named by
+		// the configuration is read here, with the privileges of the user, and its content is handed to the
+		// elevated, which answers with the path of its own copy. Returns the configuration with those paths.
+		// Every file is read before the first one is handed over: a file that cannot be read leaves nothing in
+		// the elevated.
+		string FilesToElevated(string config)
+		{
+			const int maxSize = 262144; // Same limit in the elevated (IBase::ClientFileCreate)
+
+			string[] lines = config.Split('\n');
+			List<int> fileLines = new List<int>();
+			List<ConfigBuilder.OpenVPN.LineToken> fileTokens = new List<ConfigBuilder.OpenVPN.LineToken>();
+			List<byte[]> fileContents = new List<byte[]>();
+
+			for (int l = 0; l < lines.Length; l++)
+			{
+				List<ConfigBuilder.OpenVPN.LineToken> tokens = ConfigBuilder.OpenVPN.ParseLine(lines[l]);
+				int fileToken = ConfigBuilder.OpenVPN.GetFileToken(tokens);
+				if (fileToken == -1)
+					continue;
+
+				string path = tokens[fileToken].Value;
+				try
+				{
+					using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+					{
+						byte[] buffer = new byte[maxSize + 1];
+						int length = 0;
+						while (length < buffer.Length)
+						{
+							int n = stream.Read(buffer, length, buffer.Length - length);
+							if (n <= 0)
+								break;
+							length += n;
+						}
+						if (length == 0)
+							throw new Exception("empty"); // TOTRANSLATE
+						if (length > maxSize)
+							throw new Exception("longer than " + maxSize.ToString() + " bytes"); // TOTRANSLATE
+						byte[] content = new byte[length];
+						Array.Copy(buffer, content, length);
+
+						fileLines.Add(l);
+						fileTokens.Add(tokens[fileToken]);
+						fileContents.Add(content);
+					}
+				}
+				catch (Exception ex)
+				{
+					throw new Exception(LanguageManager.GetText(LanguageItems.ConnectionFileUnusable, path, ex.Message));
+				}
+			}
+
+			for (int f = 0; f < fileLines.Count; f++)
+			{
+				string pathElevated = Engine.Instance.Elevated.DoCommandSync("openvpn-file", "id", Id, "content", Convert.ToBase64String(fileContents[f]));
+
+				lines[fileLines[f]] = m_configStartup.ReplaceLineTokenWithPath(lines[fileLines[f]], fileTokens[f], pathElevated);
+			}
+
+			return String.Join("\n", lines);
 		}
 
 		// Note: 'Transport' are tunnel over the VPN tunnel. It's here (and not object-oriented) because actually only OpenVPN (TCP) support it.
@@ -1367,13 +1442,6 @@ namespace Eddie.Core.ConnectionTypes
 					 (line.IndexOf("bad permissions", StringComparison.OrdinalIgnoreCase) != -1) ||
 					 (line.IndexOf("UNPROTECTED PRIVATE KEY", StringComparison.OrdinalIgnoreCase) != -1)))
 				{
-					// TEMP ticket 317173 — remove after root cause identified
-					if (s_sshKeyLoadDiagLogged == false)
-					{
-						s_sshKeyLoadDiagLogged = true;
-						LogSshKeyLoadFailureDiagnostics(line);
-					}
-
 					if (m_sshKeyLoadFailed == false)
 					{
 						m_sshKeyLoadFailed = true;
@@ -1381,69 +1449,6 @@ namespace Eddie.Core.ConnectionTypes
 						Session.SetReset("FATAL");
 					}
 				}
-			}
-		}
-
-		// TEMP ticket 317173: dump key-file ACL / readability while temp still exists — remove after root cause identified
-		void LogSshKeyLoadFailureDiagnostics(string triggerLine)
-		{
-			try
-			{
-				StringBuilder sb = new StringBuilder();
-				sb.Append("SSH key load failure diagnostics (ticket 317173): ");
-				sb.Append("trigger='").Append(triggerLine.PruneForReport()).Append("'; ");
-
-				string keyPath = (m_fileSshKey != null) ? m_fileSshKey.Path : "";
-				sb.Append("path='").Append(keyPath).Append("'; ");
-				sb.Append("exists=").Append(Platform.Instance.FileExists(keyPath)).Append("; ");
-
-				string material = "";
-				try
-				{
-					if (Info != null && Info.Provider != null)
-						material = Info.Provider.GetTransportSshKey("key");
-				}
-				catch (Exception exMat)
-				{
-					sb.Append("material_err='").Append(exMat.Message.PruneForReport()).Append("'; ");
-				}
-				sb.Append("material_len=").Append(material == null ? -1 : material.Length).Append("; ");
-				sb.Append("material_empty=").Append(string.IsNullOrEmpty(material)).Append("; ");
-				sb.Append("material_begin=").Append((material != null) && material.StartsWith("-----BEGIN", StringComparison.Ordinal)).Append("; ");
-
-				sb.Append("user='").Append(Environment.UserDomainName).Append('\\').Append(Environment.UserName).Append("'; ");
-				sb.Append("elevated=").Append(Platform.Instance.IsElevatedPrivileges()).Append("; ");
-
-				string sshPath = "";
-				try { sshPath = Software.GetTool("ssh").Path; } catch { }
-				sb.Append("ssh='").Append(sshPath).Append("'; ");
-
-				if (string.IsNullOrEmpty(keyPath) == false && Platform.Instance.FileExists(keyPath))
-				{
-					try
-					{
-						using (FileStream fs = File.OpenRead(keyPath))
-						{
-							sb.Append("eddie_read=ok; size=").Append(fs.Length).Append("; ");
-						}
-					}
-					catch (Exception exRead)
-					{
-						sb.Append("eddie_read=fail '").Append(exRead.GetType().Name).Append(": ").Append(exRead.Message.PruneForReport()).Append("'; ");
-					}
-
-					sb.Append("acl='").Append(Platform.Instance.FileGetPermissionsReport(keyPath).PruneForReport()).Append("'; ");
-
-					string parent = Path.GetDirectoryName(keyPath);
-					if (string.IsNullOrEmpty(parent) == false)
-						sb.Append("acl_parent='").Append(Platform.Instance.FileGetPermissionsReport(parent).PruneForReport()).Append("'; ");
-				}
-
-				Engine.Instance.Logs.Log(LogType.Warning, sb.ToString());
-			}
-			catch (Exception ex)
-			{
-				Engine.Instance.Logs.Log(LogType.Warning, "SSH key load failure diagnostics failed: " + ex.Message);
 			}
 		}
 	}

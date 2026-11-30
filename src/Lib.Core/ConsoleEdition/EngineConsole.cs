@@ -62,6 +62,9 @@ namespace Eddie.Core.ConsoleEdition
 			}
 
 			Console.CancelKeyPress += new ConsoleCancelEventHandler(Console_CancelKeyPress);
+#if EDDIE_DOTNET
+			RegisterExitOnSigTerm();
+#endif
 
 			return base.OnInit();
 		}
@@ -119,7 +122,10 @@ namespace Eddie.Core.ConsoleEdition
 			Logs.Log(LogType.Info, message + " (y/n)");
 			for (; ; )
 			{
-				string answer = Console.ReadLine().ToLowerInvariant();
+				string answer = Console.ReadLine();
+				if (answer == null)
+					return false;
+				answer = answer.ToLowerInvariant();
 				if (answer == "y")
 					return true;
 				else if (answer == "n")

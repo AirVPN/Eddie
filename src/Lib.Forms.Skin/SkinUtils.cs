@@ -19,6 +19,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
 
 #pragma warning disable CA1416 // Windows only
@@ -139,18 +140,19 @@ namespace Eddie.Forms.Skin
 			return g.MeasureString(text, f).ToSize();
 		}
 
+		// "name,size", size in the invariant culture.
 		public static string GetSystemFont()
 		{
 			if (IsUnix())
-				return m_unixFontSystemName + "," + m_unixFontSystemSize;
+				return m_unixFontSystemName + "," + m_unixFontSystemSize.ToString(CultureInfo.InvariantCulture);
 			else
-				return SystemFonts.MenuFont.Name + "," + SystemFonts.MenuFont.Size;
+				return SystemFonts.MenuFont.Name + "," + SystemFonts.MenuFont.Size.ToString(CultureInfo.InvariantCulture);
 		}
 
 		public static string GetSystemFontMonospace()
 		{
 			if (IsUnix())
-				return m_unixFontMonoSpaceName + "," + m_unixFontMonoSpaceSize;
+				return m_unixFontMonoSpaceName + "," + m_unixFontMonoSpaceSize.ToString(CultureInfo.InvariantCulture);
 
 			string fontName = "";
 			if (IsFontInstalled("Consolas"))
@@ -163,7 +165,7 @@ namespace Eddie.Forms.Skin
 				fontName = "Courier New";
 			else
 				fontName = SystemFonts.MenuFont.Name;
-			return fontName + "," + SystemFonts.MenuFont.Size;
+			return fontName + "," + SystemFonts.MenuFont.Size.ToString(CultureInfo.InvariantCulture);
 		}
 
 		public static bool IsFontInstalled(string fontName)

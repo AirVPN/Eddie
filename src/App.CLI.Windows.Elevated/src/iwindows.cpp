@@ -243,10 +243,9 @@ void IWindows::Do(const std::string& commandId, const std::string& command, std:
 		{
 			std::string signal = params["signal"];
 
-			if (m_keypair.find("openvpn_pid_" + id) != m_keypair.end())
+			pid_t pid = ProcessFind("openvpn_pid_" + id);
+			if (pid != 0)
 			{
-				pid_t pid = atoi(m_keypair["openvpn_pid_" + id].c_str());
-
 				if (GetParentProcessId(pid) != GetCurrentProcessId())
 					ThrowException("Requested a kill to a non-child elevated process");
 
@@ -258,7 +257,7 @@ void IWindows::Do(const std::string& commandId, const std::string& command, std:
 			std::string path = FsLocateExecutable("openvpn.exe", true, true);
 			std::string config = params["config"];
 
-			std::string checkResult = CheckValidOpenVpnConfigContent(config);
+			std::string checkResult = CheckValidOpenVpnConfigContent(config, ClientFilesList(id));
 			if (checkResult != "")
 			{
 				ThrowException("Not supported OpenVPN config: " + checkResult);
@@ -285,7 +284,8 @@ void IWindows::Do(const std::string& commandId, const std::string& command, std:
 					if (info.lastErrorCode != 0)
 						ThrowException(info.lastError);
 
-					m_keypair["openvpn_pid_" + id] = std::to_string(info.pid);				
+					if (ProcessRegister("openvpn_pid_" + id, info.pid) == false)
+						KillProcess("sigint", info.pid); // client already disconnected
 					ReplyCommand(commandId, "procid:" + std::to_string(info.pid));
 
 					for (;;)
@@ -332,8 +332,8 @@ void IWindows::Do(const std::string& commandId, const std::string& command, std:
 						}
 					}
 
-					m_keypair.erase("openvpn_pid_" + id);
-				
+					ProcessUnregister("openvpn_pid_" + id);
+
 					int exitCode = ExecEnd(info);
 					ReplyCommand(commandId, "return:" + std::to_string(exitCode));
 				}
@@ -363,6 +363,11 @@ void IWindows::Do(const std::string& commandId, const std::string& command, std:
 	else if (command == "network-adapter-clear-all")
 	{
 		NetworkAdapterDeleteAll();
+	}
+	else if (command == "driver-bundled-version")
+	{
+		std::string result = DriverBundledVersion(params["driver"]);
+		ReplyCommand(commandId, result);
 	}
 	else if (command == "driver-install")
 	{
@@ -417,11 +422,9 @@ void IWindows::Do(const std::string& commandId, const std::string& command, std:
 		if (interfaceId.empty() || interfaceId.length() > 32)
 			ThrowException("Invalid WireGuard interface id");
 
-		std::string keypairStopRequest = "wireguard_stop_" + id;
-
 		if (action == "stop")
 		{
-			m_keypair[keypairStopRequest] = "stop";
+			WireGuardStopRequest(id);
 		}
 		else if (action == "start")
 		{
@@ -443,6 +446,8 @@ void IWindows::Do(const std::string& commandId, const std::string& command, std:
 				HMODULE hWireGuard = NULL;
 				WIREGUARD_ADAPTER_HANDLE adapter = NULL;
 				bool adapterOwned = false;
+
+				WireGuardSession wireguardSession(this, id);
 
 				try
 				{
@@ -684,7 +689,7 @@ void IWindows::Do(const std::string& commandId, const std::string& command, std:
 						}
 
 						// Check stop requested
-						if (m_keypair.find(keypairStopRequest) != m_keypair.end())
+						if (WireGuardIsStopRequested(id))
 						{
 							ReplyCommand(commandId, "log:stop-requested");
 							break;
@@ -747,7 +752,8 @@ bool IWindows::IsServiceInstalled()
 	std::string regKey = "SYSTEM\\CurrentControlSet\\Services\\" + serviceId;
 	std::wstring regKeyW = StringUTF8ToWString(regKey);
 	LONG openRes = RegOpenKeyEx(HKEY_LOCAL_MACHINE, regKeyW.c_str(), 0, KEY_ALL_ACCESS, &hKey);
-	LONG closeOut = RegCloseKey(hKey);
+	if (openRes == ERROR_SUCCESS)
+		RegCloseKey(hKey);
 
 	return (openRes == ERROR_SUCCESS);
 }
@@ -765,21 +771,51 @@ bool IWindows::ServiceInstall()
 	// Can be active but old version that don't accept new client
 	ServiceGenericDelete(GetServiceId());
 
-	// Copy in a secure directory the launcher
-	bool securePath = false;
-	if (IsSecureServiceLocation(servicePath))
+	// A service installed from a folder that is not root-only runs a copy of the launcher, of the helper and of
+	// the tools, see IBase::ServiceDirPrepare.
+	bool serviceCopy = false;
+	if ((CanRunInPlace()) && (IsSecureServiceLocation(servicePath)))
 	{
-
+		ServiceDirRemove();
 	}
 	else
-	{	
+	{
+		// Retried while the previous service, just stopped, may still hold its images.
+		std::string elevatedCopy = "";
+		for (int attempt = 0; (attempt < 10) && (elevatedCopy == ""); attempt++)
+		{
+			if (attempt > 0)
+				::Sleep(500);
+			elevatedCopy = ServiceDirPrepare({ "Eddie-CLI-Elevated-Service.exe" });
+		}
+		if (elevatedCopy == "")
+		{
+			LogRemote("Service install: unable to copy the helper to " + GetServiceDir());
+			m_serviceInstallExitCode = ServiceInstallExitLauncherCopyFail;
+			return false;
+		}
+
+		// As on Linux and macOS, the service is not installed when the copy is not root-only.
+		servicePath = GetServiceDir() + FsPathSeparator + "Eddie-CLI-Elevated-Service.exe";
+		if (IsSecureServiceLocation(servicePath) == false)
+		{
+			LogRemote("Service install: the launcher copy " + servicePath + " is not root-only: " + CheckExecutablePathPermissions(servicePath) + CheckDirectoryRootOnlyIssues(FsFileGetDirectory(servicePath)));
+			ServiceDirRemove();
+			m_serviceInstallExitCode = ServiceInstallExitLauncherNotRootOnly;
+			return false;
+		}
+
+		elevatedPath = elevatedCopy;
+		serviceCopy = true;
+	}
+
+	// Launcher copied to the system directory by versions before 2.27.3.
+	{
 		wchar_t systemDirectory[MAX_PATH];
 		UINT size = GetSystemDirectoryW(systemDirectory, MAX_PATH);
-		std::wstring servicePathSecure = std::wstring(systemDirectory) + L"\\Eddie-VPN-Elevated-Service.exe";
-		CopyFileW(StringUTF8ToWString(servicePath).c_str(), servicePathSecure.c_str(), FALSE);
-		servicePath = StringWStringToUTF8(servicePathSecure);
-		securePath = true;
-	}	
+		if ((size != 0) && (size < MAX_PATH))
+			FsFileDelete(StringWStringToUTF8(std::wstring(systemDirectory) + L"\\Eddie-VPN-Elevated-Service.exe"));
+	}
 
 	SC_HANDLE serviceControlManager = OpenSCManager(0, 0, SC_MANAGER_ALL_ACCESS); // GENERIC_WRITE is not enough
 	if (serviceControlManager)
@@ -802,7 +838,7 @@ bool IWindows::ServiceInstall()
 				else
 				{
 					// Write Path
-					std::wstring serviceArgElevatedPath = StringUTF8ToWString(GetProcessPathCurrent());
+					std::wstring serviceArgElevatedPath = StringUTF8ToWString(elevatedPath);
 					if (RegSetValueEx(hKey, TEXT("EddieElevatedPath"), 0, REG_SZ, (LPBYTE)serviceArgElevatedPath.c_str(), (DWORD)(serviceArgElevatedPath.size() + 1) * sizeof(wchar_t)) != ERROR_SUCCESS)
 						success = false;
 
@@ -818,7 +854,9 @@ bool IWindows::ServiceInstall()
 
 					// Write Security Info
 					if (IntegrityCheckUpdate("service") == false)
-						return false;					
+						success = false;
+
+					RegCloseKey(hKey);
 				}
 			}
 
@@ -850,14 +888,23 @@ bool IWindows::ServiceInstall()
 			CloseServiceHandle(service);
 
 			if (success == false)
-			{
 				ServiceGenericDelete(GetServiceId());
-				if (securePath)
-					FsFileDelete(servicePath);
-			}
+		}
+		else
+		{
+			LogRemote("Service install: unable to create the service (" + GetLastErrorAsString() + ")");
+			success = false;
 		}
 		CloseServiceHandle(serviceControlManager);
 	}
+	else
+	{
+		LogRemote("Service install: unable to open the service control manager (" + GetLastErrorAsString() + ")");
+		success = false;
+	}
+
+	if ((success == false) && (serviceCopy))
+		ServiceDirRemove();
 
 	if (success)
 	{
@@ -871,12 +918,15 @@ bool IWindows::ServiceUninstall()
 {
 	if (IsServiceInstalled())
 	{
+		wchar_t systemDirectory[MAX_PATH];
+		UINT size = GetSystemDirectoryW(systemDirectory, MAX_PATH);
+		if ((size == 0) || (size >= MAX_PATH))
+			return false;
+
 		IntegrityCheckClean("service");
 
 		LogRemote("Service uninstalled");
 
-		wchar_t systemDirectory[MAX_PATH];
-		UINT size = GetSystemDirectoryW(systemDirectory, MAX_PATH);
 		std::wstring servicePathSecure = std::wstring(systemDirectory) + L"\\Eddie-VPN-Elevated-Service.exe";
 
 		if (GetLaunchMode() == "service")
@@ -884,23 +934,42 @@ bool IWindows::ServiceUninstall()
 			// in Windows, we cannot delete the same running process
 			std::wstring servicePathDeleteScript = std::wstring(systemDirectory) + L"\\Eddie-VPN-Elevated-Service-Delete.bat";
 
-			std::string scriptDelete = "";			
+			std::string scriptDelete = "";
 			scriptDelete += ":loop\r\n";
 			scriptDelete += "sc delete EddieElevationService\r\n";
 			scriptDelete += "if '%errorlevel%' == '1072' (\r\n"; // If 'marked for deletion', still in execution...
-			scriptDelete += "	timeout / t 1 / nobreak > null\r\n";
+			scriptDelete += "	timeout /t 1 /nobreak > nul\r\n";
 			scriptDelete += "	goto loop\r\n";
 			scriptDelete += ")\r\n";
 			if (FsFileExists(StringWStringToUTF8(servicePathSecure)))
-				scriptDelete += "del " + StringWStringToUTF8(servicePathSecure) + "\r\n";
-			scriptDelete += "del " + StringWStringToUTF8(servicePathDeleteScript) + "\r\n";
-			
-			FsFileWriteText(StringWStringToUTF8(servicePathDeleteScript), scriptDelete);
+				scriptDelete += "del \"" + StringWStringToUTF8(servicePathSecure) + "\"\r\n";
+			// The copy this service runs from (IBase::ServiceDirPrepare): in use until the service has ended.
+			if (FsDirectoryExists(GetServiceDir()))
+				scriptDelete += "rmdir /s /q \"" + GetServiceDir() + "\"\r\n";
+			SystemWideDataDel("service_origin");
+			scriptDelete += "del \"" + StringWStringToUTF8(servicePathDeleteScript) + "\"\r\n";
 
-			std::string commandDelete = "cmd /c " + StringWStringToUTF8(servicePathDeleteScript);
-			STARTUPINFOA si = { sizeof(si) };
+			// The script runs as SYSTEM and takes the ACEs System32 passes on (deleted first, so it is always a newly
+			// created file): it is not run unless it is root-only.
+			std::string scriptDeletePath = StringWStringToUTF8(servicePathDeleteScript);
+			FsFileDelete(scriptDeletePath);
+			if ((FsFileWriteText(scriptDeletePath, scriptDelete) == false) || (FsFileIsRootOnly(scriptDeletePath) == false))
+			{
+				LogRemote("Service uninstall: the delete script " + scriptDeletePath + " is not root-only or not written, not run: " + CheckExecutablePathPermissions(scriptDeletePath));
+				FsFileDelete(scriptDeletePath);
+				return false;
+			}
+
+			// cmd.exe by full path, System32 as working directory: with no path CreateProcess searches the directory
+			// of the running executable first (user-writable in the portable edition), and cmd resolves 'sc' and
+			// 'timeout' of the script in the working directory first.
+			std::wstring cmdPath = std::wstring(systemDirectory) + L"\\cmd.exe";
+			std::wstring commandDelete = L"\"" + cmdPath + L"\" /c " + servicePathDeleteScript;
+			std::vector<wchar_t> commandDeleteBuffer(commandDelete.begin(), commandDelete.end());
+			commandDeleteBuffer.push_back(L'\0');
+			STARTUPINFOW si = { sizeof(si) };
 			PROCESS_INFORMATION pi;
-			if (CreateProcessA(NULL, const_cast<char*>(commandDelete.c_str()), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+			if (CreateProcessW(cmdPath.c_str(), commandDeleteBuffer.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, systemDirectory, &si, &pi))
 			{
 				CloseHandle(pi.hProcess);
 				CloseHandle(pi.hThread);
@@ -910,8 +979,17 @@ bool IWindows::ServiceUninstall()
 		}
 		else
 		{
+			// The service is stopped and deleted first: its files are in use while it runs.
+			bool deleted = ServiceGenericDelete(GetServiceId());
 			FsFileDelete(StringWStringToUTF8(servicePathSecure));
-			return ServiceGenericDelete(GetServiceId());
+			for (int attempt = 0; attempt < 10; attempt++)
+			{
+				ServiceDirRemove();
+				if (FsDirectoryExists(GetServiceDir()) == false)
+					break;
+				::Sleep(500);
+			}
+			return deleted;
 		}
 	}
 	else
@@ -924,15 +1002,6 @@ bool IWindows::FullUninstall()
 	NetworkAdapterDeleteAll();
 	
 	return IBase::FullUninstall();
-}
-
-void IWindows::AddTorCookiePaths(const std::string& torPath, const std::string& username, std::vector<std::string>& result)
-{
-	if (torPath != "") // TorBrowser
-	{
-		std::string path = FsFileGetDirectory(torPath) + "\\..\\Data\\Tor\\control_auth_cookie";
-		result.push_back(path);
-	}
 }
 
 // --------------------------
@@ -1030,6 +1099,17 @@ std::string IWindows::GetProcessPathOfId(pid_t pid)
 	WCHAR filename[MAX_PATH+1];
 
 	processHandle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+	if ((processHandle == NULL) && (GetLastError() == ERROR_ACCESS_DENIED))
+	{
+		// A process of another user grants access only to that user and to SYSTEM: an administrator opens it
+		// with the debug privilege. This is the client of a standard user whose spot elevation was approved
+		// with the credentials of an administrator.
+		if (PrivilegeSet(SE_DEBUG_NAME, true))
+		{
+			processHandle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+			PrivilegeSet(SE_DEBUG_NAME, false);
+		}
+	}
 	if (processHandle != NULL) {
 		std::string result;
 		if (GetModuleFileNameExW(processHandle, NULL, filename, MAX_PATH) == 0)
@@ -1049,25 +1129,15 @@ std::string IWindows::GetProcessPathOfId(pid_t pid)
 	}
 }
 
-pid_t IWindows::GetProcessIdOfName(const std::string& name)
+std::string IWindows::GetUserNameOfId(const std::string& userId)
 {
-	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	// A SID is never assigned to another account: no name to compare.
+	return "";
+}
 
-	PROCESSENTRY32W entry;
-	entry.dwSize = sizeof entry;
-
-	if (!Process32FirstW(snap, &entry))
-		return 0;
-
-	do {
-		std::string exeCurrent = StringWStringToUTF8(entry.szExeFile);
-		if (exeCurrent == name)
-			return entry.th32ProcessID;
-		if (exeCurrent == name + ".exe")
-			return entry.th32ProcessID;
-	} while (Process32NextW(snap, &entry));
-
-	return 0;
+bool IWindows::IsSuperUserId(const std::string& userId)
+{
+	return (userId == "S-1-5-18"); // LocalSystem
 }
 
 void IWindows::KillProcess(const std::string& signal, pid_t pid)
@@ -1188,6 +1258,10 @@ int IWindows::ExecRaw(const std::string& path, const std::vector<std::string>& a
 
 bool IWindows::FsDirectoryCreate(const std::string& path)
 {
+	// Inside the privileged data directory a level is created already root-only, never with the inherited DACL.
+	if (PrivilegedDataPathIs(StringUTF8ToWString(path)))
+		return FsPrivilegedDirectoryEnsure(path);
+
 	if (FsDirectoryExists(path) == false)
 		return ::CreateDirectoryW(StringUTF8ToWString(path).c_str(), NULL);
 	else
@@ -1237,6 +1311,27 @@ bool IWindows::FsDirectoryDelete(const std::string& path, bool recursive)
 		return true;
 
 	std::wstring pathW = StringUTF8ToWString(path);
+
+	// Inside the privileged data directory, a level that is not ours (links included) is moved aside instead of entered.
+	if (PrivilegedDataPathIs(pathW))
+	{
+		std::vector<std::wstring> levels = PrivilegedDataLevels(pathW);
+		if (levels.empty())
+			return false;
+		for (size_t i = 0; i < levels.size(); i++)
+		{
+			PrivilegedLevelState state = FsPrivilegedLevelCheck(levels[i], NULL);
+			if (state == PrivilegedLevelMissing)
+				return true;
+			if (state != PrivilegedLevelTrusted)
+				return FsPrivilegedMoveAside(levels[i]);
+		}
+	}
+
+	// A junction or directory symlink: the link is removed, its target never entered.
+	DWORD attributes = ::GetFileAttributesW(pathW.c_str());
+	if ((attributes != INVALID_FILE_ATTRIBUTES) && ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0))
+		return (::RemoveDirectoryW(pathW.c_str()) != FALSE);
 
 	if (recursive)
 	{
@@ -1303,13 +1398,17 @@ std::vector<char> IWindows::FsFileReadBytes(const std::string& path)
 	std::wstring pathW(StringUTF8ToWString(path));
 
 	std::ifstream ifs(pathW, std::ios::binary | std::ios::ate);
+	if (!ifs)
+		return std::vector<char>();
 	std::ifstream::pos_type pos = ifs.tellg();
+	if (pos < 0)
+		return std::vector<char>();
 
-	std::vector<char>  result((const unsigned int)pos); // 2.21.0 cast added
+	std::vector<char> result(static_cast<size_t>(pos));
 
 	ifs.seekg(0, std::ios::beg);
-	if (pos > 0)
-		ifs.read(&result[0], pos);
+	if ((pos > 0) && (!ifs.read(&result[0], pos)))
+		return std::vector<char>();
 
 	return result;
 }
@@ -1418,35 +1517,11 @@ bool IWindows::FsDirectoryEnsureRootOnly(std::string path)
 {
 	std::wstring pathW = StringUTF8ToWString(path);
 
-	PSID pSidSystem = NULL;
-	PSID pSidAdmins = NULL;
-	if (ConvertStringSidToSidW(L"S-1-5-18", &pSidSystem) == FALSE) // SYSTEM
-		return false;
-	if (ConvertStringSidToSidW(L"S-1-5-32-544", &pSidAdmins) == FALSE) // Administrators
-	{
-		LocalFree(pSidSystem);
-		return false;
-	}
+	if (PrivilegedDataPathIs(pathW))
+		return FsPrivilegedDirectoryEnsure(path);
 
-	EXPLICIT_ACCESSW ea[2];
-	ZeroMemory(&ea, sizeof(ea));
-
-	ea[0].grfAccessPermissions = GENERIC_ALL;
-	ea[0].grfAccessMode = SET_ACCESS;
-	ea[0].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-	ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
-	ea[0].Trustee.TrusteeType = TRUSTEE_IS_USER;
-	ea[0].Trustee.ptstrName = (LPWSTR)pSidSystem;
-
-	ea[1].grfAccessPermissions = GENERIC_ALL;
-	ea[1].grfAccessMode = SET_ACCESS;
-	ea[1].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-	ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
-	ea[1].Trustee.TrusteeType = TRUSTEE_IS_GROUP;
-	ea[1].Trustee.ptstrName = (LPWSTR)pSidAdmins;
-
-	PACL pDacl = NULL;
-	bool ok = (SetEntriesInAclW(2, ea, NULL, &pDacl) == ERROR_SUCCESS);
+	PACL pDacl = FsRootOnlyDaclCreate();
+	bool ok = (pDacl != NULL);
 
 	if (ok && FsDirectoryExists(path) == false)
 	{
@@ -1466,76 +1541,13 @@ bool IWindows::FsDirectoryEnsureRootOnly(std::string path)
 
 	if (pDacl != NULL)
 		LocalFree(pDacl);
-	LocalFree(pSidSystem);
-	LocalFree(pSidAdmins);
 
 	return ok;
 }
 
 bool IWindows::FsDirectoryIsRootOnly(std::string path)
 {
-	if (FsDirectoryExists(path) == false)
-		return false;
-
-	std::wstring pathW = StringUTF8ToWString(path);
-
-	PACL pDacl = NULL;
-	PSECURITY_DESCRIPTOR pSD = NULL;
-	if (GetNamedSecurityInfoW(pathW.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &pDacl, NULL, &pSD) != ERROR_SUCCESS)
-		return false;
-
-	bool rootOnly = true;
-
-	PSID pSidSystem = NULL;
-	PSID pSidAdmins = NULL;
-	PSID pSidTrustedInstaller = NULL;
-	ConvertStringSidToSidW(L"S-1-5-18", &pSidSystem); // SYSTEM
-	ConvertStringSidToSidW(L"S-1-5-32-544", &pSidAdmins); // Administrators
-	ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &pSidTrustedInstaller); // TrustedInstaller
-
-	if (pDacl == NULL)
-	{
-		rootOnly = false; // NULL DACL means unrestricted access
-	}
-	else
-	{
-		for (DWORD i = 0; (i < pDacl->AceCount) && rootOnly; i++)
-		{
-			LPVOID pAce;
-			if (GetAce(pDacl, i, &pAce))
-			{
-				ACE_HEADER* aceHeader = (ACE_HEADER*)pAce;
-				if (aceHeader->AceType == ACCESS_ALLOWED_ACE_TYPE)
-				{
-					ACCESS_ALLOWED_ACE* allowedAce = (ACCESS_ALLOWED_ACE*)pAce;
-					if ((allowedAce->Mask & FILE_ADD_FILE) == FILE_ADD_FILE)
-					{
-						PSID pAceSid = (PSID)&allowedAce->SidStart;
-
-						if ((pSidSystem != NULL) && (EqualSid(pAceSid, pSidSystem)))
-							continue;
-						if ((pSidAdmins != NULL) && (EqualSid(pAceSid, pSidAdmins)))
-							continue;
-						if ((pSidTrustedInstaller != NULL) && (EqualSid(pAceSid, pSidTrustedInstaller)))
-							continue;
-
-						rootOnly = false; // A non-privileged trustee can create entries
-					}
-				}
-			}
-		}
-	}
-
-	if (pSidSystem != NULL)
-		FreeSid(pSidSystem);
-	if (pSidAdmins != NULL)
-		FreeSid(pSidAdmins);
-	if (pSidTrustedInstaller != NULL)
-		FreeSid(pSidTrustedInstaller);
-	if (pSD != NULL)
-		LocalFree(pSD);
-
-	return rootOnly;
+	return CheckDirectoryRootOnlyIssues(path).empty();
 }
 
 // --------------------------
@@ -1544,8 +1556,9 @@ bool IWindows::FsDirectoryIsRootOnly(std::string path)
 
 void IWindows::TransportListen()
 {
-	// Named pipe transport. NULL DACL: any local user may connect; clients are authenticated
-	// by IntegrityCheckFileKnown in Main(), not by the pipe ACL (shared-service model).
+	// Named pipe transport. NULL DACL: any local user may connect; who may use the helper is decided
+	// in Main() (peer user authorization in service mode, client PID in spot mode, client gate), and a
+	// refused client must be able to connect to learn that it has to ask for a spot elevation.
 	// FILE_FLAG_FIRST_PIPE_INSTANCE + nMaxInstances=1: fail closed if the pipe name already
 	// exists (squatting) and allow only one client at a time (service/spot design).
 	// Pipe keyed by launch mode ("spot"/"service").
@@ -1651,28 +1664,71 @@ int IWindows::TransportGetClientProcessId()
 	return clientProcessId;
 }
 
+std::string IWindows::TransportGetClientUserId()
+{
+	// The security context of a pipe client can be taken only after data has been read from the pipe
+	// (ImpersonateNamedPipeClient fails with ERROR_CANNOT_IMPERSONATE before that). The client sends its
+	// first command right after connecting: the first bytes are read here, with a timeout, and kept for
+	// TransportRead.
+	if (m_ipcPending.empty())
+	{
+		char buffer[4096];
+		int n = PipeRead(buffer, (int)sizeof(buffer), 10000);
+		if (n <= 0)
+			return "";
+		m_ipcPending.assign(buffer, (size_t)n);
+	}
+
+	if (ImpersonateNamedPipeClient(m_ipcPipe) == FALSE)
+		return "";
+
+	HANDLE hToken = NULL;
+	BOOL tokenOpened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &hToken);
+
+	// This thread must never go on with the identity of the client.
+	if (RevertToSelf() == FALSE)
+	{
+		LogLocal("Unable to end the impersonation of the pipe client, exit");
+		TerminateProcess(GetCurrentProcess(), 1);
+	}
+
+	std::string userId = "";
+	if (tokenOpened)
+	{
+		DWORD size = 0;
+		GetTokenInformation(hToken, TokenUser, NULL, 0, &size);
+		if (size > 0)
+		{
+			std::vector<BYTE> tokenUser(size);
+			if (GetTokenInformation(hToken, TokenUser, tokenUser.data(), size, &size))
+			{
+				LPSTR sidString = NULL;
+				if (ConvertSidToStringSidA(((TOKEN_USER*)tokenUser.data())->User.Sid, &sidString))
+				{
+					userId = sidString;
+					LocalFree(sidString);
+				}
+			}
+		}
+		CloseHandle(hToken);
+	}
+
+	return userId;
+}
+
 int IWindows::TransportRead(char* buffer, int maxLen)
 {
-	OVERLAPPED ovRead;
-	memset(&ovRead, 0, sizeof(ovRead));
-	ovRead.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (m_ipcPending.empty() == false)
+	{
+		size_t n = m_ipcPending.size();
+		if (n > (size_t)maxLen)
+			n = (size_t)maxLen;
+		memcpy(buffer, m_ipcPending.data(), n);
+		m_ipcPending.erase(0, n);
+		return (int)n;
+	}
 
-	DWORD pipeRead = 0;
-	BOOL pipeReadOk = ReadFile(m_ipcPipe, buffer, maxLen, NULL, &ovRead);
-	if ((pipeReadOk == FALSE) && (GetLastError() == ERROR_IO_PENDING))
-		pipeReadOk = GetOverlappedResult(m_ipcPipe, &ovRead, &pipeRead, TRUE);
-	else if (pipeReadOk)
-		GetOverlappedResult(m_ipcPipe, &ovRead, &pipeRead, TRUE);
-
-	DWORD pipeReadErr = GetLastError();
-	CloseHandle(ovRead.hEvent);
-
-	if (pipeReadOk)
-		return (int)pipeRead;
-	else if ((pipeReadErr == ERROR_BROKEN_PIPE) || (pipeReadErr == ERROR_PIPE_NOT_CONNECTED))
-		return 0; // client disconnected
-	else
-		return -1;
+	return PipeRead(buffer, maxLen, INFINITE);
 }
 
 int IWindows::TransportWrite(const char* buffer, int len)
@@ -1696,12 +1752,41 @@ int IWindows::TransportWrite(const char* buffer, int len)
 void IWindows::TransportClientClose()
 {
 	// Keep the pipe instance for the next client; just drop the current connection.
+	m_ipcPending.clear();
 	DisconnectNamedPipe(m_ipcPipe);
 }
 
 void IWindows::TransportServerClose()
 {
 	CloseHandle(m_ipcPipe);
+}
+
+int IWindows::PipeRead(char* buffer, int maxLen, DWORD timeoutMs)
+{
+	OVERLAPPED ovRead;
+	memset(&ovRead, 0, sizeof(ovRead));
+	ovRead.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+
+	DWORD pipeRead = 0;
+	BOOL pipeReadOk = ReadFile(m_ipcPipe, buffer, maxLen, NULL, &ovRead);
+	if ((pipeReadOk == FALSE) && (GetLastError() == ERROR_IO_PENDING))
+	{
+		if ((timeoutMs != INFINITE) && (WaitForSingleObject(ovRead.hEvent, timeoutMs) != WAIT_OBJECT_0))
+			CancelIoEx(m_ipcPipe, &ovRead);
+		pipeReadOk = GetOverlappedResult(m_ipcPipe, &ovRead, &pipeRead, TRUE);
+	}
+	else if (pipeReadOk)
+		GetOverlappedResult(m_ipcPipe, &ovRead, &pipeRead, TRUE);
+
+	DWORD pipeReadErr = GetLastError();
+	CloseHandle(ovRead.hEvent);
+
+	if (pipeReadOk)
+		return (int)pipeRead;
+	else if ((pipeReadErr == ERROR_BROKEN_PIPE) || (pipeReadErr == ERROR_PIPE_NOT_CONNECTED))
+		return 0; // client disconnected
+	else
+		return -1;
 }
 
 std::string IWindows::StringEnsureInterfaceName(const std::string& str)
@@ -1727,7 +1812,7 @@ bool IWindows::SystemWideDataSet(const std::string& key, const std::string& valu
 	
 	if (RegCreateKeyEx(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Eddie-VPN", 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) != ERROR_SUCCESS)
 		return false;
-	DWORD dataSize = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+	DWORD dataSize = static_cast<DWORD>((valueW.size() + 1) * sizeof(wchar_t));
 	bool result = (RegSetValueEx(hKey, keyW.c_str(), 0, REG_SZ, (const BYTE*)valueW.c_str(), dataSize) == ERROR_SUCCESS);
 	RegCloseKey(hKey);
 	return result;
@@ -1737,15 +1822,23 @@ std::string IWindows::SystemWideDataGet(const std::string& key, const std::strin
 {
 	std::wstring keyW = StringUTF8ToWString(key);
 	HKEY hKey;
-	wchar_t buffer[4096];
-	DWORD bufferSize = sizeof(buffer);
 
 	if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Eddie-VPN", 0, KEY_READ, &hKey) != ERROR_SUCCESS)
 		return def;
-	bool result = (RegQueryValueEx(hKey, keyW.c_str(), NULL, NULL, reinterpret_cast<BYTE*>(buffer), &bufferSize) == ERROR_SUCCESS);
+
+	DWORD bufferSize = 0;
+	std::vector<wchar_t> buffer;
+	bool result = (RegQueryValueEx(hKey, keyW.c_str(), NULL, NULL, NULL, &bufferSize) == ERROR_SUCCESS);
+	if (result)
+	{
+		// One extra zeroed element guarantees termination when the stored value has no NUL.
+		buffer.resize((bufferSize + sizeof(wchar_t) - 1) / sizeof(wchar_t) + 1, 0);
+		bufferSize = static_cast<DWORD>((buffer.size() - 1) * sizeof(wchar_t));
+		result = (RegQueryValueEx(hKey, keyW.c_str(), NULL, NULL, reinterpret_cast<BYTE*>(buffer.data()), &bufferSize) == ERROR_SUCCESS);
+	}
 	RegCloseKey(hKey);
 	if (result)
-		return StringWStringToUTF8(std::wstring(buffer));
+		return StringWStringToUTF8(std::wstring(buffer.data()));
 	else
 		return def;
 }
@@ -1798,37 +1891,46 @@ std::string IWindows::CheckExecutablePathPermissions(const std::string& path)
 			ConvertStringSidToSidW(L"S-1-5-32-544", &pSidAdmins); // SID Administrators
 			ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &pSidTrustedInstaller); // SID TrustedInstaller
 
-			for (DWORD i = 0; i < pDacl->AceCount; i++)
+			if (pDacl == NULL)
 			{
-				LPVOID pAce;
-				if (GetAce(pDacl, i, &pAce))
+				issues += "NULL DACL (unrestricted access);";
+			}
+			else
+			{
+				for (DWORD i = 0; i < pDacl->AceCount; i++)
 				{
-					ACE_HEADER* aceHeader = (ACE_HEADER*)pAce;
-					if (aceHeader->AceType == ACCESS_ALLOWED_ACE_TYPE)
+					LPVOID pAce;
+					if (GetAce(pDacl, i, &pAce))
 					{
-						ACCESS_ALLOWED_ACE* allowedAce = (ACCESS_ALLOWED_ACE*)pAce;
-						if ((allowedAce->Mask & FILE_WRITE_DATA) == FILE_WRITE_DATA)
+						ACE_HEADER* aceHeader = (ACE_HEADER*)pAce;
+						if ((aceHeader->AceFlags & INHERIT_ONLY_ACE) != 0)
+							continue; // applies only to child objects, not to this file or directory
+						if (aceHeader->AceType == ACCESS_ALLOWED_ACE_TYPE)
 						{
-							PSID pAceSid = (PSID)&allowedAce->SidStart;
-
-							if ((pSidSystem != NULL) && (EqualSid(pAceSid, pSidSystem)))
-								continue;
-							if ((pSidAdmins != NULL) && (EqualSid(pAceSid, pSidAdmins)))
-								continue;
-							if ((pSidTrustedInstaller != NULL) && (EqualSid(pAceSid, pSidTrustedInstaller)))
-								continue;
-
-							char name[256], domain[256];
-							DWORD nameSize = sizeof(name), domainSize = sizeof(domain);
-							SID_NAME_USE sidType;
-
-							if (LookupAccountSidA(NULL, pAceSid, name, &nameSize, domain, &domainSize, &sidType))
+							ACCESS_ALLOWED_ACE* allowedAce = (ACCESS_ALLOWED_ACE*)pAce;
+							if ((allowedAce->Mask & FILE_WRITE_DATA) == FILE_WRITE_DATA)
 							{
-								issues += std::string(domain) + "\\" + std::string(name) + " has write;";
-							}
-							else
-							{
-								issues += "unknown has write;";
+								PSID pAceSid = (PSID)&allowedAce->SidStart;
+
+								if ((pSidSystem != NULL) && (EqualSid(pAceSid, pSidSystem)))
+									continue;
+								if ((pSidAdmins != NULL) && (EqualSid(pAceSid, pSidAdmins)))
+									continue;
+								if ((pSidTrustedInstaller != NULL) && (EqualSid(pAceSid, pSidTrustedInstaller)))
+									continue;
+
+								char name[256], domain[256];
+								DWORD nameSize = sizeof(name), domainSize = sizeof(domain);
+								SID_NAME_USE sidType;
+
+								if (LookupAccountSidA(NULL, pAceSid, name, &nameSize, domain, &domainSize, &sidType))
+								{
+									issues += std::string(domain) + "\\" + std::string(name) + " has write;";
+								}
+								else
+								{
+									issues += "unknown has write;";
+								}
 							}
 						}
 					}
@@ -1836,15 +1938,229 @@ std::string IWindows::CheckExecutablePathPermissions(const std::string& path)
 			}
 
 			if (pSidSystem != NULL)
-				FreeSid(pSidSystem);
+				LocalFree(pSidSystem);
 			if (pSidAdmins != NULL)
-				FreeSid(pSidAdmins);
+				LocalFree(pSidAdmins);
 			if (pSidTrustedInstaller != NULL)
-				FreeSid(pSidTrustedInstaller);
+				LocalFree(pSidTrustedInstaller);
 		}
 
 		if (pSD != NULL)
 			LocalFree(pSD);
+	}
+
+	return issues;
+}
+
+std::string IWindows::CheckDirectoryRootOnlyIssues(const std::string& path)
+{
+	if (FsDirectoryExists(path) == false)
+		return "not found;";
+
+	std::wstring pathW = StringUTF8ToWString(path);
+
+	PACL pDacl = NULL;
+	PSECURITY_DESCRIPTOR pSD = NULL;
+	if (GetNamedSecurityInfoW(pathW.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &pDacl, NULL, &pSD) != ERROR_SUCCESS)
+	{
+		if (pSD != NULL)
+			LocalFree(pSD);
+		return "GetNamedSecurityInfoW error;";
+	}
+
+	std::string issues = "";
+
+	// Directories in Eddie's privileged data dir tree: the files Eddie writes there get no explicit DACL
+	// and inherit the directory ACEs, so inherit-only ACEs are counted too. Elsewhere they are skipped.
+	bool countInheritOnly = PrivilegedDataPathIs(pathW);
+
+	PSID pSidSystem = NULL;
+	PSID pSidAdmins = NULL;
+	PSID pSidTrustedInstaller = NULL;
+	ConvertStringSidToSidW(L"S-1-5-18", &pSidSystem); // SYSTEM
+	ConvertStringSidToSidW(L"S-1-5-32-544", &pSidAdmins); // Administrators
+	ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &pSidTrustedInstaller); // TrustedInstaller
+
+	if (pDacl == NULL)
+	{
+		issues += "NULL DACL (unrestricted access);";
+	}
+	else
+	{
+		for (DWORD i = 0; i < pDacl->AceCount; i++)
+		{
+			LPVOID pAce;
+			if (GetAce(pDacl, i, &pAce))
+			{
+				ACE_HEADER* aceHeader = (ACE_HEADER*)pAce;
+				if (((aceHeader->AceFlags & INHERIT_ONLY_ACE) != 0) && (countInheritOnly == false))
+					continue; // applies only to child objects, not to this directory
+				if (aceHeader->AceType == ACCESS_ALLOWED_ACE_TYPE)
+				{
+					ACCESS_ALLOWED_ACE* allowedAce = (ACCESS_ALLOWED_ACE*)pAce;
+					if ((allowedAce->Mask & FILE_ADD_FILE) == FILE_ADD_FILE)
+					{
+						PSID pAceSid = (PSID)&allowedAce->SidStart;
+
+						if ((pSidSystem != NULL) && (EqualSid(pAceSid, pSidSystem)))
+							continue;
+						if ((pSidAdmins != NULL) && (EqualSid(pAceSid, pSidAdmins)))
+							continue;
+						if ((pSidTrustedInstaller != NULL) && (EqualSid(pAceSid, pSidTrustedInstaller)))
+							continue;
+
+						char name[256], domain[256];
+						DWORD nameSize = sizeof(name), domainSize = sizeof(domain);
+						SID_NAME_USE sidType;
+
+						if (LookupAccountSidA(NULL, pAceSid, name, &nameSize, domain, &domainSize, &sidType))
+							issues += std::string(domain) + "\\" + std::string(name) + " can create files;";
+						else
+							issues += "unknown can create files;";
+					}
+				}
+			}
+		}
+	}
+
+	if (pSidSystem != NULL)
+		LocalFree(pSidSystem);
+	if (pSidAdmins != NULL)
+		LocalFree(pSidAdmins);
+	if (pSidTrustedInstaller != NULL)
+		LocalFree(pSidTrustedInstaller);
+	if (pSD != NULL)
+		LocalFree(pSD);
+
+	return issues;
+}
+
+static bool SidIsSystemOrAdministrators(PSID sid)
+{
+	bool result = false;
+	const wchar_t* known[] = {
+		L"S-1-5-18", // SYSTEM
+		L"S-1-5-32-544", // Administrators
+		L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller
+	};
+	for (size_t i = 0; (i < sizeof(known) / sizeof(known[0])) && (result == false); i++)
+	{
+		PSID pSidKnown = NULL;
+		if (ConvertStringSidToSidW(known[i], &pSidKnown))
+		{
+			result = (EqualSid(sid, pSidKnown) != FALSE);
+			LocalFree(pSidKnown);
+		}
+	}
+	return result;
+}
+
+static std::string SidDescription(PSID sid)
+{
+	char name[256];
+	char domain[256];
+	DWORD nameSize = sizeof(name);
+	DWORD domainSize = sizeof(domain);
+	SID_NAME_USE sidType;
+	if (LookupAccountSidA(NULL, sid, name, &nameSize, domain, &domainSize, &sidType))
+		return std::string(domain) + "\\" + std::string(name);
+
+	std::string result = "unknown account";
+	LPSTR sidString = NULL;
+	if (ConvertSidToStringSidA(sid, &sidString))
+	{
+		result = sidString;
+		LocalFree(sidString);
+	}
+	return result;
+}
+
+std::string IWindows::CheckObjectAdminOnlyIssues(const std::string& path, bool ancestor)
+{
+	std::string issues = "";
+
+	PSID pOwner = NULL;
+	PACL pDacl = NULL;
+	PSECURITY_DESCRIPTOR pSD = NULL;
+	std::wstring pathW = StringUTF8ToWString(path);
+	if (GetNamedSecurityInfoW(pathW.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &pOwner, NULL, &pDacl, NULL, &pSD) != ERROR_SUCCESS)
+		return path + ": security information not readable;";
+
+	// The owner can always rewrite the access list, whatever it grants.
+	if ((pOwner == NULL) || (SidIsSystemOrAdministrators(pOwner) == false))
+		issues += path + ": owned by " + ((pOwner != NULL) ? SidDescription(pOwner) : std::string("nobody")) + ";";
+
+	if (pDacl == NULL)
+	{
+		issues += path + ": no access list;";
+	}
+	else
+	{
+		// Rights that change, delete or re-permission the object. For a folder above, only those that replace an
+		// entry of the path: adding other entries to it (as every user can in the root of a volume) does not.
+		DWORD rights = DELETE | WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD;
+		if (ancestor == false)
+			rights |= FILE_WRITE_DATA | FILE_APPEND_DATA; // same bits as FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY
+
+		GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+
+		for (DWORD i = 0; i < pDacl->AceCount; i++)
+		{
+			LPVOID pAce = NULL;
+			if (GetAce(pDacl, i, &pAce) == FALSE)
+				continue;
+
+			ACE_HEADER* aceHeader = (ACE_HEADER*)pAce;
+			if (aceHeader->AceType != ACCESS_ALLOWED_ACE_TYPE)
+				continue;
+			if ((aceHeader->AceFlags & INHERIT_ONLY_ACE) != 0)
+				continue; // applies only to child objects, not to this file or directory
+
+			ACCESS_ALLOWED_ACE* allowedAce = (ACCESS_ALLOWED_ACE*)pAce;
+			DWORD mask = allowedAce->Mask;
+			MapGenericMask(&mask, &mapping);
+			if ((mask & rights) == 0)
+				continue;
+
+			PSID pAceSid = (PSID)&allowedAce->SidStart;
+			if (SidIsSystemOrAdministrators(pAceSid))
+				continue;
+
+			issues += path + ": can be modified by " + SidDescription(pAceSid) + ";";
+		}
+	}
+
+	if (pSD != NULL)
+		LocalFree(pSD);
+
+	return issues;
+}
+
+std::string IWindows::CheckInPlaceIssues(const std::string& path)
+{
+	std::string dir = FsFileGetDirectory(path);
+
+	// The file, its folder, and the files that would be run or loaded from the folder.
+	std::string issues = CheckObjectAdminOnlyIssues(path, false) + CheckObjectAdminOnlyIssues(dir, false);
+	std::vector<std::string> files = FsFilesInPath(dir);
+	for (std::vector<std::string>::const_iterator i = files.begin(); i != files.end(); ++i)
+	{
+		if ((IsBundledToolFileName(*i)) || (*i == "Eddie-CLI-Elevated-Service.exe"))
+			issues += CheckObjectAdminOnlyIssues(dir + FsPathSeparator + *i, false);
+	}
+
+	// The folders above, up to the root of the volume: who can delete or re-permission one of them can put another
+	// folder in the place of the one below it.
+	for (;;)
+	{
+		std::string parent = FsFileGetDirectory(dir);
+		if ((parent.length() == 2) && (parent[1] == ':'))
+			parent += FsPathSeparator; // "C:" is the current folder of the drive, "C:\" its root
+		if (parent == dir)
+			break;
+
+		issues += CheckObjectAdminOnlyIssues(parent, true);
+		dir = parent;
 	}
 
 	return issues;
@@ -2103,6 +2419,248 @@ bool IWindows::ServiceGenericDelete(const std::string& id)
 		return false;
 }
 
+bool IWindows::PrivilegeSet(const wchar_t* name, bool enable)
+{
+	HANDLE hToken = NULL;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken))
+		return false;
+
+	bool result = false;
+
+	TOKEN_PRIVILEGES privileges;
+	privileges.PrivilegeCount = 1;
+	privileges.Privileges[0].Attributes = enable ? SE_PRIVILEGE_ENABLED : 0;
+	if (LookupPrivilegeValueW(NULL, name, &privileges.Privileges[0].Luid))
+	{
+		// AdjustTokenPrivileges succeeds also when the token does not hold the privilege: the last error tells.
+		if (AdjustTokenPrivileges(hToken, FALSE, &privileges, 0, NULL, NULL) && (GetLastError() == ERROR_SUCCESS))
+			result = true;
+	}
+
+	CloseHandle(hToken);
+
+	return result;
+}
+
+bool IWindows::PrivilegedDataPathIs(const std::wstring& pathW)
+{
+	std::wstring baseW = StringUTF8ToWString(GetPrivilegedDataDir());
+	if ((baseW.empty()) || (pathW.size() < baseW.size()))
+		return false;
+	if (CompareStringOrdinal(pathW.c_str(), (int)baseW.size(), baseW.c_str(), (int)baseW.size(), TRUE) != CSTR_EQUAL)
+		return false;
+	return (pathW.size() == baseW.size()) || (pathW[baseW.size()] == L'\\') || (pathW[baseW.size()] == L'/');
+}
+
+std::vector<std::wstring> IWindows::PrivilegedDataLevels(const std::wstring& pathW)
+{
+	// The privileged data directory, then each directory below it down to pathW. Empty when pathW is outside
+	// it or has a "." / ".." component.
+	std::vector<std::wstring> levels;
+	if (PrivilegedDataPathIs(pathW) == false)
+		return levels;
+
+	std::wstring currentW = StringUTF8ToWString(GetPrivilegedDataDir());
+	levels.push_back(currentW);
+
+	size_t pos = currentW.size();
+	while (pos < pathW.size())
+	{
+		size_t start = pos + 1;
+		size_t end = pathW.find_first_of(L"\\/", start);
+		if (end == std::wstring::npos)
+			end = pathW.size();
+		if (end > start)
+		{
+			std::wstring nameW = pathW.substr(start, end - start);
+			if ((nameW == L".") || (nameW == L".."))
+				return std::vector<std::wstring>();
+			currentW += L"\\" + nameW;
+			levels.push_back(currentW);
+		}
+		pos = end;
+	}
+
+	return levels;
+}
+
+bool IWindows::FsOwnerIsTrusted(PSID pSidOwner)
+{
+	if ((pSidOwner == NULL) || (IsValidSid(pSidOwner) == FALSE))
+		return false;
+
+	if ((IsWellKnownSid(pSidOwner, WinLocalSystemSid)) || (IsWellKnownSid(pSidOwner, WinBuiltinAdministratorsSid)))
+		return true;
+
+	bool trusted = false;
+
+	PSID pSidTrustedInstaller = NULL;
+	if (ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &pSidTrustedInstaller)) // TrustedInstaller
+	{
+		trusted = (EqualSid(pSidOwner, pSidTrustedInstaller) != FALSE);
+		LocalFree(pSidTrustedInstaller);
+	}
+
+	// The default owner of the objects this process creates (Administrators for an elevated token).
+	HANDLE hToken = NULL;
+	if ((trusted == false) && (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)))
+	{
+		DWORD size = 0;
+		GetTokenInformation(hToken, TokenOwner, NULL, 0, &size);
+		if (size > 0)
+		{
+			std::vector<BYTE> buffer(size);
+			if (GetTokenInformation(hToken, TokenOwner, buffer.data(), size, &size))
+				trusted = (EqualSid(pSidOwner, ((TOKEN_OWNER*)buffer.data())->Owner) != FALSE);
+		}
+		CloseHandle(hToken);
+	}
+
+	return trusted;
+}
+
+PACL IWindows::FsRootOnlyDaclCreate()
+{
+	// SYSTEM and Administrators full control, inherited by subdirectories and files. Caller frees with LocalFree.
+	PSID pSidSystem = NULL;
+	PSID pSidAdmins = NULL;
+	if (ConvertStringSidToSidW(L"S-1-5-18", &pSidSystem) == FALSE) // SYSTEM
+		return NULL;
+	if (ConvertStringSidToSidW(L"S-1-5-32-544", &pSidAdmins) == FALSE) // Administrators
+	{
+		LocalFree(pSidSystem);
+		return NULL;
+	}
+
+	EXPLICIT_ACCESSW ea[2];
+	ZeroMemory(&ea, sizeof(ea));
+
+	ea[0].grfAccessPermissions = GENERIC_ALL;
+	ea[0].grfAccessMode = SET_ACCESS;
+	ea[0].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+	ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+	ea[0].Trustee.TrusteeType = TRUSTEE_IS_USER;
+	ea[0].Trustee.ptstrName = (LPWSTR)pSidSystem;
+
+	ea[1].grfAccessPermissions = GENERIC_ALL;
+	ea[1].grfAccessMode = SET_ACCESS;
+	ea[1].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+	ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+	ea[1].Trustee.TrusteeType = TRUSTEE_IS_GROUP;
+	ea[1].Trustee.ptstrName = (LPWSTR)pSidAdmins;
+
+	PACL pDacl = NULL;
+	if (SetEntriesInAclW(2, ea, NULL, &pDacl) != ERROR_SUCCESS)
+		pDacl = NULL;
+
+	LocalFree(pSidSystem);
+	LocalFree(pSidAdmins);
+
+	return pDacl;
+}
+
+IWindows::PrivilegedLevelState IWindows::FsPrivilegedLevelCheck(const std::wstring& pathW, PSECURITY_DESCRIPTOR pSecurityDescriptorApply)
+{
+	// Opened without following a reparse point; with pSecurityDescriptorApply, its DACL is set on a trusted level
+	// through the same handle (no inheritance propagation to the content).
+	DWORD access = READ_CONTROL;
+	if (pSecurityDescriptorApply != NULL)
+		access |= WRITE_DAC;
+	HANDLE h = CreateFileW(pathW.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+	{
+		DWORD error = GetLastError();
+		if ((error == ERROR_FILE_NOT_FOUND) || (error == ERROR_PATH_NOT_FOUND))
+			return PrivilegedLevelMissing;
+		return PrivilegedLevelForeign;
+	}
+
+	bool trusted = false;
+	BY_HANDLE_FILE_INFORMATION info;
+	if ((GetFileInformationByHandle(h, &info)) && ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) && ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0))
+	{
+		PSID pSidOwner = NULL;
+		PSECURITY_DESCRIPTOR pSecurityDescriptor = NULL;
+		if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &pSidOwner, NULL, NULL, NULL, &pSecurityDescriptor) == ERROR_SUCCESS)
+		{
+			trusted = FsOwnerIsTrusted(pSidOwner);
+			LocalFree(pSecurityDescriptor);
+		}
+	}
+
+	PrivilegedLevelState state = (trusted ? PrivilegedLevelTrusted : PrivilegedLevelForeign);
+	if ((trusted) && (pSecurityDescriptorApply != NULL) && (SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, pSecurityDescriptorApply) == FALSE))
+		state = PrivilegedLevelError;
+
+	CloseHandle(h);
+	return state;
+}
+
+bool IWindows::FsPrivilegedMoveAside(const std::wstring& pathW)
+{
+	// Renaming needs only FILE_DELETE_CHILD on the parent, whatever the object's own DACL. The object is never
+	// entered: removed only when it is a link or an empty directory, otherwise left under the new name.
+	std::wstring asideW = pathW + L".untrusted-" + std::to_wstring(GetTickCount64());
+	if (MoveFileExW(pathW.c_str(), asideW.c_str(), 0) == FALSE)
+		return false;
+	if (RemoveDirectoryW(asideW.c_str()) == FALSE)
+		DeleteFileW(asideW.c_str());
+	return true;
+}
+
+bool IWindows::FsPrivilegedLevelEnsure(const std::wstring& pathW, PSECURITY_DESCRIPTOR pSecurityDescriptor)
+{
+	// Retried when another account creates the level between the check and CreateDirectoryW.
+	for (int attempt = 0; attempt < 5; attempt++)
+	{
+		PrivilegedLevelState state = FsPrivilegedLevelCheck(pathW, pSecurityDescriptor);
+		if (state == PrivilegedLevelTrusted)
+			return true;
+		if (state == PrivilegedLevelError)
+			return false;
+		if (state == PrivilegedLevelForeign)
+		{
+			if (FsPrivilegedMoveAside(pathW) == false)
+				return false;
+			continue;
+		}
+
+		SECURITY_ATTRIBUTES sa;
+		sa.nLength = sizeof(sa);
+		sa.lpSecurityDescriptor = pSecurityDescriptor;
+		sa.bInheritHandle = FALSE;
+		if (::CreateDirectoryW(pathW.c_str(), &sa))
+			return true;
+		if (GetLastError() != ERROR_ALREADY_EXISTS)
+			return false;
+	}
+	return false;
+}
+
+bool IWindows::FsPrivilegedDirectoryEnsure(const std::string& path)
+{
+	// Every level from the privileged data directory down to path, parents first: once a level is secured no
+	// other account can create, rename or delete anything in it.
+	std::vector<std::wstring> levels = PrivilegedDataLevels(StringUTF8ToWString(path));
+	if (levels.empty())
+		return false;
+
+	PACL pDacl = FsRootOnlyDaclCreate();
+	if (pDacl == NULL)
+		return false;
+
+	SECURITY_DESCRIPTOR sd;
+	bool ok = ((InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION)) &&
+		(SetSecurityDescriptorDacl(&sd, TRUE, pDacl, FALSE)) &&
+		(SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)));
+
+	for (size_t i = 0; (ok) && (i < levels.size()); i++)
+		ok = FsPrivilegedLevelEnsure(levels[i], &sd);
+
+	LocalFree(pDacl);
+	return ok;
+}
+
 std::string IWindows::GetBundledInfPath(const std::string& driver)
 {
 	std::string infName;
@@ -2124,6 +2682,21 @@ std::string IWindows::GetBundledInfPath(const std::string& driver)
 	return "";
 }
 
+// Version from the 'DriverVer = <date>,<version>' line of the bundled INF, "" if unavailable.
+std::string IWindows::DriverBundledVersion(const std::string& driver)
+{
+	std::string infPath = GetBundledInfPath(driver);
+	if (infPath == "")
+		return "";
+
+	std::string driverVer = StringExtractBetween(FsFileReadText(infPath), "DriverVer", "\n");
+	size_t comma = driverVer.find(',');
+	if (comma == std::string::npos)
+		return "";
+
+	return StringTrim(driverVer.substr(comma + 1));
+}
+
 std::string IWindows::DriverInstall(const std::string& driver)
 {
 	if (driver != "ovpn-dco" && driver != "tap-windows6")
@@ -2137,8 +2710,9 @@ std::string IWindows::DriverInstall(const std::string& driver)
 
 	ExecResult result = ExecEx(pnputil, { "/add-driver", infPath, "/install" });
 
-	// exit 0 = new install, exit 259 = already up-to-date, exit 5 = already exists in store
-	if (result.exit != 0 && result.exit != 259 && result.exit != 5)
+	// exit 0 = new install, exit 259 = already up-to-date, exit 5 = already exists in store,
+	// exit 3010 = installed, a device was busy and the new driver is active only after a reboot
+	if (result.exit != 0 && result.exit != 259 && result.exit != 5 && result.exit != 3010)
 	{
 		ThrowException("pnputil /add-driver failed for " + driver +
 			": exit=" + std::to_string(result.exit) +
@@ -2153,6 +2727,9 @@ std::string IWindows::DriverInstall(const std::string& driver)
 
 	if (result.exit == 259 || result.exit == 5)
 		return "already-installed";
+
+	if (result.exit == 3010)
+		return "reboot-required";
 
 	return "installed";
 }
@@ -2200,6 +2777,13 @@ std::string IWindows::NetworkAdapterCreate(const std::string& driver, const std:
 	}
 
 	ExecResult result = ExecEx(tapctl, { "create", "--hwid", hwid, "--name", nameSafe });
+	if (result.exit != 0)
+	{
+		// A previous adapter with the same name may still be under removal by Windows.
+		LogRemote("Creation of the " + driver + " network adapter '" + nameSafe + "' failed, retry in 5 seconds: " + GetExecResultReport(result));
+		Sleep(5000);
+		result = ExecEx(tapctl, { "create", "--hwid", hwid, "--name", nameSafe });
+	}
 	if (result.exit != 0)
 	{
 		LogRemote("Creation of the " + driver + " network adapter '" + nameSafe + "' failed: " + GetExecResultReport(result));

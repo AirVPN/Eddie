@@ -33,10 +33,6 @@ protected:
 	virtual bool ServiceUninstall();
 	virtual bool FullUninstall();
 
-	// Virtual
-protected:
-	virtual 	void AddTorCookiePaths(const std::string& torPath, const std::string& username, std::vector<std::string>& result);
-
 	// Virtual Pure, OS
 protected:
 	virtual bool IsRoot();
@@ -47,7 +43,8 @@ protected:
 	virtual pid_t GetParentProcessId();
 	virtual pid_t GetParentProcessId(pid_t pid);
 	virtual std::string GetProcessPathOfId(pid_t pid);
-	virtual pid_t GetProcessIdOfName(const std::string& name);
+	virtual std::string GetUserNameOfId(const std::string& userId);
+	virtual bool IsSuperUserId(const std::string& userId);
 	virtual void KillProcess(const std::string& signal, pid_t pid);
 	virtual std::string GetCmdlineOfProcessId(pid_t pid);
 	virtual std::string GetWorkingDirOfProcessId(pid_t pid);
@@ -78,10 +75,13 @@ protected:
 	virtual void TransportListen();
 	virtual bool TransportAccept();
 	virtual int TransportGetClientProcessId();
+	virtual std::string TransportGetClientUserId();
 	virtual int TransportRead(char* buffer, int maxLen);
 	virtual int TransportWrite(const char* buffer, int len);
 	virtual void TransportClientClose();
 	virtual void TransportServerClose();
+	// Read from the pipe; with a timeout other than INFINITE, -1 when nothing arrives in time.
+	int PipeRead(char* buffer, int maxLen, DWORD timeoutMs);
 
 	virtual std::string StringEnsureInterfaceName(const std::string& str);
 
@@ -92,10 +92,16 @@ protected:
 	virtual bool SystemWideDataDel(const std::string& key);
 	virtual bool SystemWideDataClean();
 	virtual std::string CheckExecutablePathPermissions(const std::string& path);
+	virtual std::string CheckDirectoryRootOnlyIssues(const std::string& path);
+	// Owner and access list of one object. ancestor: a folder above the one being judged, where only the rights
+	// that replace an entry of the path count.
+	std::string CheckObjectAdminOnlyIssues(const std::string& path, bool ancestor);
+	virtual std::string CheckInPlaceIssues(const std::string& path);
 
 	// IPC transport state
 private:
 	HANDLE m_ipcPipe = INVALID_HANDLE_VALUE; // single instance: server handle is also the connection
+	std::string m_ipcPending;                // bytes read by TransportGetClientUserId, returned first by TransportRead
 
 	// Protected
 protected:
@@ -119,7 +125,24 @@ protected:
 
 	bool ServiceGenericDelete(const std::string& id);
 
+	// Enables or disables a privilege held by the token of this process; false if the token does not hold it.
+	bool PrivilegeSet(const wchar_t* name, bool enable);
+
+	// Privileged data directory (GetPrivilegedDataDir and below): every level must be a real directory owned by
+	// SYSTEM, Administrators, TrustedInstaller or the owner this process gives to new objects. Any other object
+	// at a level is moved aside, never entered: its owner can always reopen its DACL.
+	enum PrivilegedLevelState { PrivilegedLevelMissing, PrivilegedLevelTrusted, PrivilegedLevelForeign, PrivilegedLevelError };
+	bool PrivilegedDataPathIs(const std::wstring& pathW);
+	std::vector<std::wstring> PrivilegedDataLevels(const std::wstring& pathW);
+	bool FsOwnerIsTrusted(PSID pSidOwner);
+	PACL FsRootOnlyDaclCreate();
+	PrivilegedLevelState FsPrivilegedLevelCheck(const std::wstring& pathW, PSECURITY_DESCRIPTOR pSecurityDescriptorApply);
+	bool FsPrivilegedMoveAside(const std::wstring& pathW);
+	bool FsPrivilegedLevelEnsure(const std::wstring& pathW, PSECURITY_DESCRIPTOR pSecurityDescriptor);
+	bool FsPrivilegedDirectoryEnsure(const std::string& path);
+
 	std::string GetBundledInfPath(const std::string& driver);
+	std::string DriverBundledVersion(const std::string& driver);
 	std::string DriverInstall(const std::string& driver);
 	std::string DriverUninstall(const std::string& driver);
 

@@ -154,7 +154,7 @@ namespace Eddie.Platform.Windows
 			try
 			{
 				// Check VC++ Redistributable
-				// Need because our lib include libcurl, and static link of libcurl is not recommended
+				// Required by bundled OpenVPN binaries (VCRUNTIME140.dll)
 				bool vcRuntimeAvailable = false;
 
 				// <2.20
@@ -396,7 +396,20 @@ namespace Eddie.Platform.Windows
 					processStart.Arguments = "service=install";
 					System.Diagnostics.Process p = System.Diagnostics.Process.Start(processStart);
 					p.WaitForExit();
-					return (GetService(true) == true);
+					if (GetService(true))
+						return true;
+
+					// Exit codes defined in Lib.CLI.Elevated/include/ibase.h (ServiceInstallExit*).
+					int exitCode = p.ExitCode;
+					// Folder of the copy the service runs from, when it is installed from a folder that is not root-only (IBase::GetServiceDir of the elevated).
+					string serviceDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Eddie-VPN", "service");
+					if (exitCode == 2)
+						Engine.Instance.Logs.Log(LogType.Warning, LanguageManager.GetText(LanguageItems.WindowsServiceInstallLauncherCopyFail, serviceDir));
+					else if (exitCode == 3)
+						Engine.Instance.Logs.Log(LogType.Warning, LanguageManager.GetText(LanguageItems.WindowsServiceInstallLauncherNotRootOnly, serviceDir));
+					else
+						Engine.Instance.Logs.Log(LogType.Warning, LanguageManager.GetText(LanguageItems.WindowsServiceInstallFail, exitCode.ToString()));
+					return false;
 				}
 				else
 				{
@@ -496,58 +509,6 @@ namespace Eddie.Platform.Windows
 				Engine.Instance.Logs.Log(LogType.Warning, "Unable to restrict file permissions of '" + path + "': " + ex.Message);
 				return false;
 			}
-		}
-
-		public override string FileGetPermissionsReport(string path)
-		{
-			try
-			{
-				FileSystemSecurity security;
-				if (Directory.Exists(path))
-					security = new DirectoryInfo(path).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
-				else
-					security = new FileInfo(path).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
-
-				StringBuilder result = new StringBuilder();
-				result.Append("owner=").Append(DescribeSid(security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier));
-				result.Append("; protected=").Append(security.AreAccessRulesProtected);
-
-				AuthorizationRuleCollection rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
-				result.Append("; aces=").Append(rules.Count);
-				foreach (FileSystemAccessRule rule in rules)
-				{
-					result.Append("; ace=").Append(DescribeSid(rule.IdentityReference as SecurityIdentifier));
-					result.Append(',').Append(rule.AccessControlType.ToString());
-					result.Append(',').Append(rule.FileSystemRights.ToString().Replace(", ", "+"));
-					result.Append(rule.IsInherited ? ",inherited" : ",explicit");
-				}
-
-				return result.ToString();
-			}
-			catch (Exception ex)
-			{
-				return "error: " + ex.Message;
-			}
-		}
-
-		// SID plus its display name when resolvable: an unresolvable or localized name explains
-		// why name-based ACL tools fail on that system.
-		private static string DescribeSid(SecurityIdentifier sid)
-		{
-			if (sid == null)
-				return "unknown";
-
-			string name;
-			try
-			{
-				name = ((NTAccount)sid.Translate(typeof(NTAccount))).Value;
-			}
-			catch (Exception)
-			{
-				name = "unresolved";
-			}
-
-			return sid.Value + "(" + name + ")";
 		}
 
 		public override string FileAdaptProcessExec(string path)
@@ -834,7 +795,9 @@ namespace Eddie.Platform.Windows
 
 		public override bool OnIPv6Restore()
 		{
-			if ((Wfp.RemoveItem("ipv6_block_all")) && (Wfp.RemoveItem("ipv6_allow_loopback")))
+			bool removedBlock = Wfp.RemoveItem("ipv6_block_all");
+			bool removedLoopback = Wfp.RemoveItem("ipv6_allow_loopback");
+			if (removedBlock && removedLoopback)
 				Engine.Instance.Logs.Log(LogType.Verbose, LanguageManager.GetText(LanguageItems.IPv6RestoredWpf));
 
 			base.OnIPv6Restore();
@@ -849,7 +812,7 @@ namespace Eddie.Platform.Windows
 			// The bundled ovpn-dco driver is the Windows 11 edition: on Windows 10 the device is
 			// created without error but never starts, so no adapter becomes available. The directive
 			// also makes DisablesDataChannelOffload() true, so the tap-windows6 adapter is prepared.
-			if (IsWin11OrNewer() == false)
+			if ((IsWin11OrNewer() == false) && (Engine.Instance.GetOpenVpnTool().VersionAboveOrEqual("2.6")))
 			{
 				if (config.ExistsDirective("disable-dco") == false)
 					config.AppendDirective("disable-dco", "", "OS");
@@ -866,7 +829,7 @@ namespace Eddie.Platform.Windows
 			if (connection is Core.ConnectionTypes.OpenVPN)
 			{
 				Core.ConnectionTypes.OpenVPN connectionOpenVPN = connection as Core.ConnectionTypes.OpenVPN;
-				if (connectionOpenVPN.ConfigStartup.DisablesDataChannelOffload())
+				if ((Engine.Instance.GetOpenVpnTool().VersionUnder("2.6")) || (connectionOpenVPN.ConfigStartup.DisablesDataChannelOffload()))
 					return "tap-windows6";
 				else
 					return "ovpn-dco";
@@ -1067,6 +1030,11 @@ namespace Eddie.Platform.Windows
 					if (jNetworkInterface["status"].ValueString != "Up")
 						skip = true;
 
+					// An interface with neither IPv4 nor IPv6 has no DNS setting: the NDIS filter and scheduler
+					// instances that .NET lists next to each adapter.
+					if ((jNetworkInterface.HasKey("support_ipv4")) && (jNetworkInterface.HasKey("support_ipv6")) && (Conversions.ToBool(jNetworkInterface["support_ipv4"].Value) == false) && (Conversions.ToBool(jNetworkInterface["support_ipv6"].Value) == false))
+						skip = true;
+
 					if (skip == false)
 					{
 						// IPv4
@@ -1078,6 +1046,10 @@ namespace Eddie.Platform.Windows
 							entry.Description = interfaceName;
 							entry.Layer = "IPv4";
 							entry.Dns = dnsIPv4;
+
+							// Recorded in the recovery file before the change is made.
+							m_listOldDns.Add(entry);
+							Recovery.Save();
 
 							if (dns.OnlyIPv4.Count == 0)
 							{
@@ -1091,7 +1063,6 @@ namespace Eddie.Platform.Windows
 								nIPv4++;
 							}
 
-							m_listOldDns.Add(entry);
 							Engine.Instance.Logs.Log(LogType.Verbose, LanguageManager.GetText(LanguageItems.OsWindowsNetworkAdapterDnsDone, "IPv4", entry.Description, (entry.Dns.OnlyIPv4.Count == 0 ? "automatic" : "manual" + " (" + entry.Dns.OnlyIPv4.ToString() + ")"), dns.OnlyIPv4.ToString()));
 						}
 
@@ -1103,6 +1074,10 @@ namespace Eddie.Platform.Windows
 							entry.Description = interfaceName;
 							entry.Layer = "IPv6";
 							entry.Dns = dnsIPv6;
+
+							// Recorded in the recovery file before the change is made.
+							m_listOldDns.Add(entry);
+							Recovery.Save();
 
 							if (dns.OnlyIPv6.Count == 0)
 							{
@@ -1116,7 +1091,6 @@ namespace Eddie.Platform.Windows
 								nIPv6++;
 							}
 
-							m_listOldDns.Add(entry);
 							Engine.Instance.Logs.Log(LogType.Verbose, LanguageManager.GetText(LanguageItems.OsWindowsNetworkAdapterDnsDone, "IPv6", entry.Description, (entry.Dns.OnlyIPv6.Count == 0 ? "automatic" : "manual" + " (" + entry.Dns.OnlyIPv6.ToString() + ")"), dns.OnlyIPv6.ToString()));
 						}
 					}
@@ -1255,28 +1229,44 @@ namespace Eddie.Platform.Windows
 					{
 						if (m_oldMetricIPv4 != -1)
 						{
-							int idx = adapter.GetIPProperties().GetIPv4Properties().Index;
-							int current = NativeMethods.GetInterfaceMetric(idx, "ipv4");
-							if (current != m_oldMetricIPv4)
+							try
 							{
-								string fromStr = (current == 0) ? "Automatic" : current.ToString(CultureInfo.InvariantCulture);
-								string toStr = (m_oldMetricIPv4 == 0) ? "Automatic" : m_oldMetricIPv4.ToString(CultureInfo.InvariantCulture);
-								Engine.Instance.Logs.Log(LogType.Verbose, LanguageManager.GetText(LanguageItems.NetworkAdapterMetricRestore, adapter.Name, fromStr, toStr, "IPv4"));
-								Engine.Instance.Elevated.DoCommandSync("set-interface-metric", "idx", idx.ToString(CultureInfo.InvariantCulture), "layer", "ipv4", "value", m_oldMetricIPv4.ToString(CultureInfo.InvariantCulture));
+								int idx = adapter.GetIPProperties().GetIPv4Properties().Index;
+								int current = NativeMethods.GetInterfaceMetric(idx, "ipv4");
+								if (current != m_oldMetricIPv4)
+								{
+									string fromStr = (current == 0) ? "Automatic" : current.ToString(CultureInfo.InvariantCulture);
+									string toStr = (m_oldMetricIPv4 == 0) ? "Automatic" : m_oldMetricIPv4.ToString(CultureInfo.InvariantCulture);
+									Engine.Instance.Logs.Log(LogType.Verbose, LanguageManager.GetText(LanguageItems.NetworkAdapterMetricRestore, adapter.Name, fromStr, toStr, "IPv4"));
+									Engine.Instance.Elevated.DoCommandSync("set-interface-metric", "idx", idx.ToString(CultureInfo.InvariantCulture), "layer", "ipv4", "value", m_oldMetricIPv4.ToString(CultureInfo.InvariantCulture));
+								}
+							}
+							catch (NetworkInformationException ex)
+							{
+								// IPv4 already removed from the adapter (e.g. during teardown): no metric to restore.
+								Engine.Instance.Logs.Log(LogType.Verbose, ex);
 							}
 							m_oldMetricIPv4 = -1;
 						}
 
 						if (m_oldMetricIPv6 != -1)
 						{
-							int idx = adapter.GetIPProperties().GetIPv6Properties().Index;
-							int current = NativeMethods.GetInterfaceMetric(idx, "ipv6");
-							if (current != m_oldMetricIPv6)
+							try
 							{
-								string fromStr = (current == 0) ? "Automatic" : current.ToString(CultureInfo.InvariantCulture);
-								string toStr = (m_oldMetricIPv6 == 0) ? "Automatic" : m_oldMetricIPv6.ToString(CultureInfo.InvariantCulture);
-								Engine.Instance.Logs.Log(LogType.Verbose, LanguageManager.GetText(LanguageItems.NetworkAdapterMetricRestore, adapter.Name, fromStr, toStr, "IPv6"));
-								Engine.Instance.Elevated.DoCommandSync("set-interface-metric", "idx", idx.ToString(CultureInfo.InvariantCulture), "layer", "ipv6", "value", m_oldMetricIPv6.ToString(CultureInfo.InvariantCulture));
+								int idx = adapter.GetIPProperties().GetIPv6Properties().Index;
+								int current = NativeMethods.GetInterfaceMetric(idx, "ipv6");
+								if (current != m_oldMetricIPv6)
+								{
+									string fromStr = (current == 0) ? "Automatic" : current.ToString(CultureInfo.InvariantCulture);
+									string toStr = (m_oldMetricIPv6 == 0) ? "Automatic" : m_oldMetricIPv6.ToString(CultureInfo.InvariantCulture);
+									Engine.Instance.Logs.Log(LogType.Verbose, LanguageManager.GetText(LanguageItems.NetworkAdapterMetricRestore, adapter.Name, fromStr, toStr, "IPv6"));
+									Engine.Instance.Elevated.DoCommandSync("set-interface-metric", "idx", idx.ToString(CultureInfo.InvariantCulture), "layer", "ipv6", "value", m_oldMetricIPv6.ToString(CultureInfo.InvariantCulture));
+								}
+							}
+							catch (NetworkInformationException ex)
+							{
+								// IPv6 already removed from the adapter (e.g. during teardown): no metric to restore.
+								Engine.Instance.Logs.Log(LogType.Verbose, ex);
 							}
 							m_oldMetricIPv6 = -1;
 						}
@@ -1542,8 +1532,11 @@ namespace Eddie.Platform.Windows
 
 		public override string OpenVpnEnsureInterface(string driver, string ifaceName)
 		{
-			if (GetDriverVersion(driver) == "")
+			string installedVersion = GetDriverVersion(driver);
+			if (installedVersion == "")
 				Core.Engine.Instance.Elevated.DoCommandSync("driver-install", "driver", driver);
+			else if (Engine.Instance.ProfileOptions.GetBool("windows.disable_driver_upgrade") == false)
+				OpenVpnUpgradeDriver(driver, installedVersion);
 
 			Json jNetworkInfo = Engine.Instance.NetworkInfoUpdate();
 			Json jNetworkInterfaceSelected = FindDriverInterface(driver, ifaceName, jNetworkInfo);
@@ -1579,6 +1572,29 @@ namespace Eddie.Platform.Windows
 			Engine.Instance.Logs.LogVerbose("Using " + driver + " network interface \"" + jNetworkInterfaceSelected["name"].ValueString + " (" + jNetworkInterfaceSelected["description"].ValueString + ")\"");
 
 			return jNetworkInterfaceSelected["id"].ValueString;
+		}
+
+		// Never downgrades; a failed upgrade is logged and the installed driver stays in use.
+		private void OpenVpnUpgradeDriver(string driver, string installedVersion)
+		{
+			try
+			{
+				string bundledVersion = Core.Engine.Instance.Elevated.DoCommandSync("driver-bundled-version", "driver", driver).Trim();
+				if ((bundledVersion == "") || (installedVersion.VersionUnder(bundledVersion) == false))
+					return;
+
+				Engine.Instance.Logs.Log(LogType.InfoImportant, LanguageManager.GetText(LanguageItems.OsDriverNeedUpgrade, driver, installedVersion, bundledVersion));
+
+				string result = Core.Engine.Instance.Elevated.DoCommandSync("driver-install", "driver", driver).Trim();
+				if (result == "reboot-required")
+					Engine.Instance.Logs.Log(LogType.Warning, "Tunnel driver " + driver + " " + bundledVersion + " will be active after a system reboot.");
+				else
+					Engine.Instance.Logs.LogVerbose("Tunnel driver " + driver + " now at version " + GetDriverVersion(driver));
+			}
+			catch (Exception ex)
+			{
+				Engine.Instance.Logs.Log(LogType.Warning, "Tunnel driver " + driver + " upgrade failed: " + ex.Message);
+			}
 		}
 
 		private string GetDriverDeviceId(string driver)

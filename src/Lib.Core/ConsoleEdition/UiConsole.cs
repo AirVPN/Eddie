@@ -55,6 +55,10 @@ namespace Eddie.Core.ConsoleEdition
 			if (Engine.StartCommandLine.Exists("batch"))
 				return;
 
+			// With the input redirected (a pipe, a file) there is no key to read: Console.KeyAvailable throws.
+			if (Console.IsInputRedirected)
+				return;
+
 			// try/catch because throw an exception if stdin is redirected.
 			try
 			{

@@ -67,4 +67,9 @@
 *.dmg		binary
 *.pkg		binary
 
+# Signed driver packages: the .cat holds the hash of the exact .inf bytes, EOL conversion breaks the signature
+*.inf		binary
+*.cat		binary
+*.sys		binary
+
 

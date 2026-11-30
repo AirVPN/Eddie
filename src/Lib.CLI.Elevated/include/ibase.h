@@ -16,10 +16,12 @@
 // along with Eddie. If not, see <http://www.gnu.org/licenses/>.
 // </eddie_source_header>
 
-#include <iostream> 
+#include <atomic>
+#include <iostream>
 #include <string>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -41,6 +43,11 @@ const std::string FsEndLine = "\n";
 #endif
 
 #define NETBUFSIZE 256*256*10 // Maximum size of a single IPC command/buffer
+
+// Exit codes of a failed "service=install" run; the client maps them to a log message (Lib.Platform.Windows, SetServiceImpl).
+const int ServiceInstallExitFail = 1;
+const int ServiceInstallExitLauncherCopyFail = 2;
+const int ServiceInstallExitLauncherNotRootOnly = 3;
 
 #include "ping.h"
 
@@ -70,11 +77,11 @@ public:
 class IBase
 {
 private:
-	std::string m_elevatedVersion = "v1378";
+	std::string m_elevatedVersion = "v1379";
 
 	std::string m_session_key;
 	std::mutex m_mutex_inout;
-	bool m_clientConnected = false;
+	std::atomic<bool> m_clientConnected{ false }; // written by the main loop and by SendMessage, read by command threads
 	bool m_debug = false;
 	time_t m_lastModified = 0;
 	std::map<pid_t, bool> m_pidManaged;
@@ -85,10 +92,21 @@ private:
 	std::string m_stagingDir;
 	std::string m_runtimeDir;
 	std::string m_stateDir;
+	std::mutex m_wireguardMutex; // guards m_wireguardRunning and m_wireguardStopRequests
+	std::set<std::string> m_wireguardRunning;
+	std::set<std::string> m_wireguardStopRequests;
+	std::mutex m_keypairMutex; // guards m_keypair
+	std::map<std::string, std::string> m_keypair; // OpenVPN / Hummingbird processes by key, see ProcessRegister
+
+	std::mutex m_clientFilesMutex; // guards m_clientFiles
+	std::map<std::string, std::vector<std::string>> m_clientFiles; // files handed over by the client, by connection id, see ClientFileCreate
+	unsigned long m_clientFilesCounter = 0; // part of the file name: never the same name twice
+	std::atomic<unsigned int> m_session{ 0 }; // client session, incremented at every accept; command threads keep theirs
+	std::mutex m_pingEngineMutex; // held by the running ping engine: one engine at a time
 
 protected:
 	std::map<std::string, std::string> m_cmdline;
-	std::map<std::string, std::string> m_keypair;
+	int m_serviceInstallExitCode = ServiceInstallExitFail; // exit code of "service=install" when ServiceInstall fails
 
 	// Engine
 public:
@@ -142,26 +160,53 @@ protected:
 	virtual bool IntegrityCheckUpdate(const std::string mode);
 	virtual void IntegrityCheckClean(const std::string mode);
 	virtual std::string IntegrityCheckRead(const std::string mode);
-	virtual std::string IntegrityCheckBuild();
+	virtual std::string IntegrityCheckBuild(const std::string& dir); // dir: the folder to list
 	// denyReason, when provided, receives a short description of the failed check.
 	virtual bool IntegrityCheckFileKnown(const std::string& path, std::string* denyReason = NULL);
+	// Folder the clients of this helper run from: the folder of the helper, or, for the copy run by a service
+	// installed from a folder that is not root-only (see ServiceDirPrepare), the folder it was installed from.
+	std::string GetClientDir();
+
+	// Users allowed to use the service. A user is added when one of its clients passes a spot elevation, which
+	// requires administrator authentication; the super user is always allowed.
+	bool ServiceUserIsAllowed(const std::string& userId);
+	void ServiceUserAllow(const std::string& userId);
 
 	// Executable security
 	bool IsRunnableExecutable(const std::string& path);
 	bool IsSecureServiceLocation(const std::string& path);
 	bool CanUseDirectPath(const std::string& path);
+	// The folder this helper runs from can be used as it is (tools run in place, a service registered on it): the
+	// helper and its folder pass CanUseDirectPath and CheckInPlaceIssues finds nothing. When false the folder is
+	// treated as the folder of a user: staging, and a copy for a service (ServiceDirPrepare). It decides where the
+	// helper runs from, never whether a tool may be run.
+	bool CanRunInPlace();
 
-	// Root-only machine-wide data directory (stage/, run/, state/ are subdirs).
+	// Root-only machine-wide data directory (stage/, run/, state/, service/ are subdirs; on Linux it also holds
+	// the file of SystemWideDataSet / SystemWideDataGet).
 	// OS-specific: /var/lib/eddie-vpn (Linux), /var/run/eddie-vpn (macOS), C:\ProgramData\Eddie-VPN (Windows).
+	// Privileged tools, with their libraries and drivers, among the files of the folder of the helper: by name prefix.
+	bool IsBundledToolFileName(const std::string& file);
 	bool StagingPrepare();
 	void PrivilegedDataCleanup();
 
 	std::string GetStagingDir();
 
+	// A service installed from a folder that is not root-only runs a copy of the helper and of the bundled tools,
+	// made at the install in a root-only folder that survives a restart: after the install the service runs and
+	// loads nothing from the folder it was installed from.
+	virtual std::string GetServiceDir();
+	// moreFiles: other files of the folder of the helper to copy. Returns the path of the copy of the helper,
+	// empty when the folder could not be prepared (nothing is left behind).
+	std::string ServiceDirPrepare(const std::vector<std::string>& moreFiles = std::vector<std::string>());
+	void ServiceDirRemove();
+	bool IsServiceCopy(); // this helper is the copy run by such a service
+
 	// Dedicated root-only directory for persistent privileged data (e.g. network lock rule
 	// backups). Distinct from run/ (purged on startup) and from the system temp. Created and
 	// secured root-only; contents survive elevated restarts until explicitly removed.
-	std::string GetStateDir();
+	// Linux: /run/eddie-vpn/state, emptied at every boot as the firewall rules its files belong to.
+	virtual std::string GetStateDir();
 	bool StatePrepare();
 
 	// Dedicated root-only directory for transient privileged files (e.g. the OpenVPN config
@@ -187,7 +232,6 @@ protected:
 	virtual std::vector<std::string> GetNetworkInterfacesNames();	
 
 	virtual std::string GetTempPath(const std::string& filename);
-	virtual void AddTorCookiePaths(const std::string& torPath, const std::string& username, std::vector<std::string>& result);
 
 	// Virtual Pure, OS
 protected:
@@ -200,7 +244,8 @@ protected:
 	virtual pid_t GetParentProcessId() = 0;
 	virtual pid_t GetParentProcessId(pid_t pid) = 0;
 	virtual std::string GetProcessPathOfId(pid_t pid) = 0;
-	virtual pid_t GetProcessIdOfName(const std::string& name) = 0;
+	virtual std::string GetUserNameOfId(const std::string& userId) = 0; // login name of a user id; empty if unknown, or where ids are never reused (Windows)
+	virtual bool IsSuperUserId(const std::string& userId) = 0;          // root (POSIX), LocalSystem (Windows)
 	virtual void KillProcess(const std::string& signal, pid_t pid) = 0;
 	virtual std::string GetCmdlineOfProcessId(pid_t pid) = 0;
 	virtual std::string GetWorkingDirOfProcessId(pid_t pid) = 0;
@@ -231,6 +276,7 @@ protected:
 	virtual void TransportListen() = 0;                           // create+bind+listen; throws on failure
 	virtual bool TransportAccept() = 0;                           // block until a client connects; false if stop requested
 	virtual int TransportGetClientProcessId() = 0;               // peer PID of the connected client (0 if unknown)
+	virtual std::string TransportGetClientUserId() = 0;          // user of the connected client, attested by the OS: UID (POSIX), SID (Windows); empty if unknown
 	virtual int TransportRead(char* buffer, int maxLen) = 0;     // >0 bytes read, 0 peer closed, <0 error
 	virtual int TransportWrite(const char* buffer, int len) = 0; // bytes written, <0 error
 	virtual void TransportClientClose() = 0;                     // drop the current client connection
@@ -245,6 +291,11 @@ protected:
 	virtual bool SystemWideDataDel(const std::string& key) = 0;
 	virtual bool SystemWideDataClean() = 0;
 	virtual std::string CheckExecutablePathPermissions(const std::string& path) = 0;
+	virtual std::string CheckDirectoryRootOnlyIssues(const std::string& path) = 0; // empty when FsDirectoryIsRootOnly would be true
+	// What lets an account other than the system and its administrators replace the file at 'path' although
+	// CanUseDirectPath accepts it: the folders above its folder; on Windows also the owners and the rights that
+	// delete or re-permission. Empty when nothing is found.
+	virtual std::string CheckInPlaceIssues(const std::string& path) = 0;
 
 	// Utils filesystem
 protected:
@@ -302,9 +353,14 @@ protected:
 	unsigned long GetTimestampUnix();
 	std::map<std::string, std::string> IniConfigToMap(const std::string& ini, std::string sectionKeySeparator = ".", bool convertKeyToLower = true);
 	std::map<std::string, std::string> ParseCommandLine(const std::vector<std::string>& args);
-	std::string ParseOpenVpnConfigDirective(const std::string& line);
+	bool StringHasControlChars(const std::string& str);
+	std::vector<std::string> ParseOpenVpnConfigLine(const std::string& line);
+	std::string NormalizeOpenVpnDirectiveName(const std::string& token);
+	bool IsOpenVpnDirectiveRefused(const std::string& name);
+	bool IsOpenVpnSetenvNameAllowed(const std::string& name);
 	std::string CheckValidOpenVpnConfigFile(const std::string& path);
-	std::string CheckValidOpenVpnConfigContent(const std::string& body);
+	// clientFiles: the only files that a directive reading a file may name (see ClientFileCreate).
+	std::string CheckValidOpenVpnConfigContent(const std::string& body, const std::vector<std::string>& clientFiles = std::vector<std::string>());
 	std::string CheckValidHummingbirdConfigFile(const std::string& path);
 	std::string CheckValidWireGuardConfig(const std::string& config);
 
@@ -315,6 +371,48 @@ protected:
 	void PidAdd(pid_t pid);
 	void PidRemove(pid_t pid);
 	bool PidManaged(pid_t pid);
+
+	// OpenVPN / Hummingbird processes started by command threads, by key ("openvpn_pid_<id>"); the main loop
+	// stops them when the client disconnects.
+	bool ProcessRegister(const std::string& key, pid_t pid); // false when the client already disconnected: the caller stops the process
+	pid_t ProcessFind(const std::string& key); // 0 when not registered
+	void ProcessUnregister(const std::string& key);
+	std::vector<pid_t> ProcessUnregisterAll();
+
+	// Files that the configuration of an OpenVPN / Hummingbird connection names (certificates, keys, CRL, user
+	// and password of the VPN or of a proxy, key passphrase): written here, in the root-only runtime directory,
+	// from content sent by the client, which reads its own files with its own privileges. A configuration may
+	// name only these files in the directives that read a file (see CheckValidOpenVpnConfigContent). Deleted
+	// when the command that starts the process of the connection ends, when one of them cannot be created and
+	// when the client disconnects.
+	std::string ClientFileCreate(const std::string& id, const std::string& content); // path of the new file
+	std::vector<std::string> ClientFilesList(const std::string& id);
+	void ClientFilesDelete(const std::string& id);
+	void ClientFilesDeleteAll();
+
+	// WireGuard tunnel threads, by session id: a thread registers at start and unregisters after
+	// removing its interface; it exits when a stop is requested for its id.
+	bool WireGuardSessionStart(const std::string& id); // false when a session with this id is already running
+	void WireGuardSessionEnd(const std::string& id);
+	void WireGuardStopRequest(const std::string& id);
+	bool WireGuardIsStopRequested(const std::string& id);
+	bool WireGuardStopAll(int timeoutMs); // stop every running session and wait; false on timeout
+
+	// Registers a WireGuard session for the lifetime of the object, also when the thread leaves by an exception.
+	// Throws when a session with the same id is already running (nothing registered, so nothing to unregister).
+	class WireGuardSession
+	{
+	public:
+		WireGuardSession(IBase* base, const std::string& id) : m_base(base), m_id(id)
+		{
+			if (m_base->WireGuardSessionStart(m_id) == false)
+				m_base->ThrowException("WireGuard session already running");
+		}
+		~WireGuardSession() { m_base->WireGuardSessionEnd(m_id); }
+	private:
+		IBase* m_base;
+		std::string m_id;
+	};
 
 	// Helper
 	void ThrowException(const std::string& message);		
@@ -328,4 +426,4 @@ protected:
 
 
 
-void ThreadCommand(IBase* impl, const std::string id, const std::string command, std::map<std::string, std::string> params);
+void ThreadCommand(IBase* impl, const std::string id, const std::string command, std::map<std::string, std::string> params, unsigned int session);

@@ -46,6 +46,9 @@ set VARDEPLOYPATH=!VARSCRIPTDIR!\..\files\eddie-!VARPACKAGEPROJECT!_!VARVERSION!
 
 echo Build Windows Portable, Project: !VARPROJECT!, OS: !VAROS!, Arch: !VARARCH!, Line: !VARLINE!
 
+echo Step: Version check
+dotnet run --project "!VARSCRIPTDIR!\..\..\src\App.Checking\Checking.csproj" --configuration Release -- --check || goto :error
+
 IF EXIST "!VARDEPLOYPATH!" (
 	echo "Already builded: !VARDEPLOYPATH!"
 	exit /b 0;

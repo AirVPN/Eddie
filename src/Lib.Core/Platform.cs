@@ -450,12 +450,6 @@ namespace Eddie.Core
 			return false;
 		}
 
-		// Human readable owner/permissions of a file or directory, for diagnostic logs. Empty if unsupported.
-		public virtual string FileGetPermissionsReport(string path)
-		{
-			return "";
-		}
-
 		public virtual bool FileEnsurePermission(string path, string mode)
 		{
 			return false;

@@ -460,7 +460,7 @@ namespace Eddie.Core
 			SetDefault("dns.mode", "text", "auto", LanguageManager.GetText(LanguageItems.ManOptionDnsMode));
 			SetDefault("dns.servers", "text", "", LanguageManager.GetText(LanguageItems.ManOptionDnsServers));
 			SetDefault("dns.interfaces.names", "text", "", NotInManNever);
-			SetDefault("dns.interfaces.types", "text", "auto", NotInManNever); // "auto", "all", comma-separated // not implemented yet in macOS, always 'all'
+			SetDefault("dns.interfaces.types", "text", "auto", NotInManNever); // "auto", "all", comma-separated // Windows only; ignored on Linux/macOS
 			SetDefaultBool("dns.delegate", false, LanguageManager.GetText(LanguageItems.ManOptionDnsDelegate));
 			SetDefaultBool("dns.check", true, LanguageManager.GetText(LanguageItems.ManOptionDnsCheck));
 			SetDefaultInt("dns.cache.ttl", 3600, LanguageManager.GetText(LanguageItems.ManOptionDnsCacheTTL));
@@ -491,6 +491,7 @@ namespace Eddie.Core
 			SetDefault("tools.ssh.path", "path_file", "", LanguageManager.GetText(LanguageItems.ManOptionToolsSshPath));
 			SetDefault("tools.ssl.path", "path_file", "", LanguageManager.GetText(LanguageItems.ManOptionToolsSslPath));
 
+			SetDefaultChoice("http.ca", "system,bundled", "bundled", LanguageManager.GetText(LanguageItems.ManOptionHttpCa));
 			SetDefaultInt("http.timeout", 10, LanguageManager.GetText(LanguageItems.ManOptionHttpTimeout));
 
 			SetDefaultBool("webui.enabled", false, NotInManYet); // WebUI it's a Eddie 3.* feature not yet committed on GitHub.
@@ -554,6 +555,7 @@ namespace Eddie.Core
 			// Windows only			
 			SetDefaultBool("windows.start_os", Platform.Instance.GetAutoStart(), NotInManYet);
 			SetDefaultBool("windows.adapters.cleanup", true, LanguageManager.GetText(LanguageItems.ManOptionWindowsDriverCleanup));
+			SetDefaultBool("windows.disable_driver_upgrade", false, LanguageManager.GetText(LanguageItems.ManOptionWindowsDisableDriverUpgrade));
 			SetDefaultBool("windows.tap_up", true, LanguageManager.GetText(LanguageItems.ManOptionWindowsTapUp));
 			SetDefaultBool("windows.wfp.dynamic", false, LanguageManager.GetText(LanguageItems.ManOptionWindowsWfpDynamic));
 			SetDefaultBool("windows.dns.lock", true, LanguageManager.GetText(LanguageItems.ManOptionWindowsDnsLock));
@@ -590,7 +592,7 @@ namespace Eddie.Core
 			SetDefault("gui.list.logs", "text", "", NotInManNever);
 
 			// UI - macOS Only
-			// SetDefaultBool("gui.osx.dock", false, NotInMan); // See this FAQ: https://airvpn.org/topic/13331-its-possible-to-hide-the-icon-in-dock-bar-under-os-x/
+			// SetDefaultBool("gui.osx.dock", false, NotInMan);
 			SetDefaultBool("gui.osx.visible", false, NotInManNever);
 
 			if (true) 

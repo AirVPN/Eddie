@@ -1,6 +1,6 @@
 // <eddie_source_header>
 // This file is part of Eddie/AirVPN software.
-// Copyright (C)2014-2023 AirVPN (support@airvpn.org) / https://airvpn.org )
+// Copyright (C)2014-2023 AirVPN (support@airvpn.org) / https://airvpn.org
 //
 // Eddie is free software: you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -40,7 +40,8 @@ using json = nlohmann::json;
 #define CURL_STATICLIB
 #include <curl\curl.h>
 #pragma comment(lib, "Crypt32.lib")
-#pragma comment(lib, "Wldap32.lib")
+#pragma comment(lib, "Bcrypt.lib")
+#pragma comment(lib, "Secur32.lib")
 #pragma comment(lib, "Normaliz.lib")
 #pragma comment(lib, "libcurl_a.lib")
 
@@ -161,7 +162,7 @@ static size_t eddie_curl_writecallback(void* data, size_t size, size_t nmemb, st
 
 void eddie_curl(const char* jRequest, unsigned int resultMaxLen, char* jResult)
 {
-	json jsonRequest = json::parse(jRequest);
+	json jsonRequest;
 
 	json jsonResponse;
 
@@ -175,6 +176,8 @@ void eddie_curl(const char* jRequest, unsigned int resultMaxLen, char* jResult)
 	{
 		try
 		{
+			jsonRequest = json::parse(jRequest);
+
 			std::string bufferHeaders;
 			std::string bufferBody;
 
@@ -197,7 +200,10 @@ void eddie_curl(const char* jRequest, unsigned int resultMaxLen, char* jResult)
 
 			curl_easy_setopt(hcurl, CURLOPT_USERAGENT, jsonRequest["useragent"].get<std::string>().c_str());
 
-			curl_easy_setopt(hcurl, CURLOPT_CAINFO, jsonRequest["cacert"].get<std::string>().c_str());
+			// Empty cacert: use the default CA store of the TLS backend.
+			std::string cacert = jsonRequest["cacert"].get<std::string>();
+			if (cacert != "")
+				curl_easy_setopt(hcurl, CURLOPT_CAINFO, cacert.c_str());
 
 			if (jsonRequest["iplayer"] == "4")
 				curl_easy_setopt(hcurl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -264,9 +270,22 @@ void eddie_curl(const char* jRequest, unsigned int resultMaxLen, char* jResult)
 			curl_slist_free_all(resolveList);
 	}
 
-	std::string jResultStr = jsonResponse.dump();
-	if (jResultStr.size() > resultMaxLen)
-		return;
+	// No exception may leave this extern "C" function.
+	try
+	{
+		// Bytes that are not valid UTF-8 (response headers from a server or proxy) become U+FFFD instead of throwing.
+		std::string jResultStr = jsonResponse.dump(-1, ' ', false, json::error_handler_t::replace);
+		if (jResultStr.size() >= resultMaxLen) // no room for the terminating NUL
+			jResultStr = "{\"error\":\"Response too large\"}";
+		if (jResultStr.size() >= resultMaxLen)
+			return;
 
-	strcpy_s(jResult, resultMaxLen, jResultStr.c_str());
+		strcpy_s(jResult, resultMaxLen, jResultStr.c_str());
+	}
+	catch (...)
+	{
+		const char* jError = "{\"error\":\"Unable to encode the response\"}";
+		if (strlen(jError) < resultMaxLen)
+			strcpy_s(jResult, resultMaxLen, jError);
+	}
 }

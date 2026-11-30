@@ -144,7 +144,7 @@ namespace Eddie.Core
 							if (Platform.Instance.OsCredentialSystemWrite(Id, SavePassword) == false)
 							{
 								// User not authorize the OS keychain, or fail. Revert to plain mode.
-								Engine.Instance.Logs.LogFatal(LanguageManager.GetText(LanguageItems.OptionsWriteNoKeyring));
+								Engine.Instance.Logs.LogWarning(LanguageManager.GetText(LanguageItems.OptionsWriteNoKeyring));
 								SaveFormat = "v2n";
 								SavePassword = Constants.PasswordIfEmpty;
 							}

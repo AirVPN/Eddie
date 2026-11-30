@@ -33,17 +33,6 @@ namespace Eddie.Core
 				return nodeAttr.Value;
 		}
 
-		public static string[] GetAttributeStringArray(this XmlNode node, string name)
-		{
-			XmlAttribute nodeAttr = node.Attributes[name];
-			if (nodeAttr == null)
-				return new string[0];
-			else if (nodeAttr.Value == "") // New in 2.8
-				return new string[0];
-			else
-				return nodeAttr.Value.Split(',');
-		}
-
 		public static bool GetAttributeBool(this XmlNode node, string name, bool def)
 		{
 			XmlAttribute nodeAttr = node.Attributes[name];
@@ -83,14 +72,6 @@ namespace Eddie.Core
 		public static void SetAttributeString(this XmlElement node, string name, string val)
 		{
 			node.SetAttribute(name, val);
-		}
-
-		public static void SetAttributeStringArray(this XmlElement node, string name, string[] val)
-		{
-			if ((val == null) || (val.Length == 0)) // Added in 2.8
-				node.SetAttribute(name, "");
-			else
-				node.SetAttribute(name, String.Join(",", val)); // TODO: Escaping
 		}
 
 		public static void SetAttributeBool(this XmlElement node, string name, bool val)

@@ -178,7 +178,7 @@ namespace Eddie.Core
 							message += "'" + arg + "';";
 						}
 					}
-					message = message.RegExReplace("[a-zA-Z0-9+/]{30,}=", "{base64-omissis}");
+					message = message.PruneForReport();
 					Engine.Instance.Logs.Log(LogType.Verbose, message);
 				}
 

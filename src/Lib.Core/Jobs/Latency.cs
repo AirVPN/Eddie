@@ -65,7 +65,7 @@ namespace Eddie.Core.Jobs
 
 					int delay = delaySuccess;
 					if (connectionInfo.PingFailedConsecutive > 0)
-						delay = delayRetry;
+						delay = (int)Math.Max(delayRetry, Math.Min(delayRetry * connectionInfo.PingFailedConsecutive, 600));
 
 					if (timeNow - connectionInfo.LastPingTest >= delay)
 					{

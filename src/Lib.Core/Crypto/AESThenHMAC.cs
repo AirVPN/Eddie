@@ -245,13 +245,14 @@ namespace Eddie.Core.Crypto
 			using (var hmac = new HMACSHA256(authKey))
 			{
 				var sentTag = new byte[hmac.HashSize / 8];
-				// Calculate Tag
-				var calcTag = hmac.ComputeHash(encryptedMessage, 0, encryptedMessage.Length - sentTag.Length);
 				var ivLength = (BlockBitSize / 8);
 
-				// if message length is to small just return null
+				// if message length is too small just return null
 				if (encryptedMessage.Length < sentTag.Length + nonSecretPayloadLength + ivLength)
 					return null;
+
+				// Calculate Tag
+				var calcTag = hmac.ComputeHash(encryptedMessage, 0, encryptedMessage.Length - sentTag.Length);
 
 				// Grab Sent Tag
 				Array.Copy(encryptedMessage, encryptedMessage.Length - sentTag.Length, sentTag, 0, sentTag.Length);
@@ -366,33 +367,30 @@ namespace Eddie.Core.Crypto
 			if (encryptedMessage.Length < nonSecretPayloadLength + saltPairLength)
 				return null;
 
-			byte[] cryptKey;
-			byte[] authKey;
-			int payloadLength;
-
-			if (encryptedMessage[nonSecretPayloadLength] == PayloadVersionSha256)
-			{				
-				if (encryptedMessage.Length < nonSecretPayloadLength + 1 + saltPairLength)
-					return null;
+			if ((encryptedMessage[nonSecretPayloadLength] == PayloadVersionSha256) && (encryptedMessage.Length >= nonSecretPayloadLength + 1 + saltPairLength))
+			{
 				var cryptSalt = new byte[saltBytes];
 				var authSalt = new byte[saltBytes];
 				Array.Copy(encryptedMessage, nonSecretPayloadLength + 1, cryptSalt, 0, saltBytes);
 				Array.Copy(encryptedMessage, nonSecretPayloadLength + 1 + saltBytes, authSalt, 0, saltBytes);
-				cryptKey = Pbkdf2Compat.DeriveKeySha256(password, cryptSalt, Iterations, keyBytes);
-				authKey = Pbkdf2Compat.DeriveKeySha256(password, authSalt, Iterations, keyBytes);
-				payloadLength = nonSecretPayloadLength + 1 + saltPairLength;
+				byte[] cryptKey = Pbkdf2Compat.DeriveKeySha256(password, cryptSalt, Iterations, keyBytes);
+				byte[] authKey = Pbkdf2Compat.DeriveKeySha256(password, authSalt, Iterations, keyBytes);
+				byte[] decrypted = SimpleDecrypt(encryptedMessage, cryptKey, authKey, nonSecretPayloadLength + 1 + saltPairLength);
+				if (decrypted != null)
+					return decrypted;
+				// A legacy blob (no version byte) whose first salt byte equals the version byte: try the legacy layout.
 			}
-			else
-			{				
+
+			{
 				var cryptSalt = new byte[saltBytes];
 				var authSalt = new byte[saltBytes];
 				Array.Copy(encryptedMessage, nonSecretPayloadLength, cryptSalt, 0, saltBytes);
 				Array.Copy(encryptedMessage, nonSecretPayloadLength + saltBytes, authSalt, 0, saltBytes);
+				byte[] cryptKey;
+				byte[] authKey;
 				Pbkdf2Compat.DeriveKeysLegacy(password, cryptSalt, authSalt, Iterations, keyBytes, out cryptKey, out authKey);
-				payloadLength = nonSecretPayloadLength + saltPairLength;
+				return SimpleDecrypt(encryptedMessage, cryptKey, authKey, nonSecretPayloadLength + saltPairLength);
 			}
-
-			return SimpleDecrypt(encryptedMessage, cryptKey, authKey, payloadLength);
 		}
 	}
 }

@@ -9,7 +9,7 @@
     <AssemblyName>Eddie-UI</AssemblyName>
     <MonoMacResourcePrefix>Resources</MonoMacResourcePrefix>
     <ApplicationIcon>icon.ico</ApplicationIcon>
-    <ReleaseVersion>2.26.0</ReleaseVersion>
+    <ReleaseVersion>2.27.3</ReleaseVersion>
     <ProductVersion>8.0.30703</ProductVersion>
     <SchemaVersion>2.0</SchemaVersion>
     <UseXamMacFullFramework>true</UseXamMacFullFramework>

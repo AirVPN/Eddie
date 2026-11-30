@@ -21,6 +21,7 @@ using Eddie.Forms.Skin;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
 
 #pragma warning disable CA1416 // Windows only
@@ -404,7 +405,7 @@ namespace Eddie.Forms.Forms
 			if (o.Get("gui.font.normal.name") != "")
 			{
 				chkUiFontGeneral.Checked = true;
-				lblUiFontGeneral.Text = o.Get("gui.font.normal.name") + ", " + o.GetFloat("gui.font.normal.size").ToString();
+				lblUiFontGeneral.Text = o.Get("gui.font.normal.name") + ", " + SkinReference.ParseFontSize(o.Get("gui.font.normal.size")).ToString(CultureInfo.InvariantCulture);
 			}
 			else
 			{
@@ -816,7 +817,7 @@ namespace Eddie.Forms.Forms
 			{
 				int posComma = lblUiFontGeneral.Text.IndexOfInv(",");
 				o.Set("gui.font.normal.name", lblUiFontGeneral.Text.Substring(0, posComma));
-				o.Set("gui.font.normal.size", lblUiFontGeneral.Text.Substring(posComma + 1));
+				o.SetFloat("gui.font.normal.size", SkinReference.ParseFontSize(lblUiFontGeneral.Text.Substring(posComma + 1).Trim()));
 			}
 			else
 			{
@@ -1624,9 +1625,11 @@ namespace Eddie.Forms.Forms
 			using (FontDialog dlg = new FontDialog())
 			{
 				dlg.Font = SkinForm.Skin.FontNormal;
+				dlg.MinSize = (int)SkinReference.FontSizeMin;
+				dlg.MaxSize = (int)SkinReference.FontSizeMax;
 				if (dlg.ShowDialog() == DialogResult.OK)
 				{
-					lblUiFontGeneral.Text = dlg.Font.Name + ", " + dlg.Font.SizeInPoints.ToString();
+					lblUiFontGeneral.Text = dlg.Font.Name + ", " + dlg.Font.SizeInPoints.ToString(CultureInfo.InvariantCulture);
 				}
 			}
 		}

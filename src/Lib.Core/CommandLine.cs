@@ -59,11 +59,19 @@ namespace Eddie.Core
 		// Import / Export
 		// ------------
 
+		// Values of options marked Omissis or Secret are replaced with "(omissis)".
 		public string GetFull()
 		{
+			ProfileOptions options = Engine.Instance.ProfileOptions ?? new ProfileOptions();
 			string o = "";
 			foreach (KeyValuePair<string, string> item in Params)
-				o += item.Key + "=\"" + item.Value + "\" ";
+			{
+				string v = item.Value;
+				ProfileOption option = options.GetOption(item.Key);
+				if ((option != null) && (option.Omissis || option.Secret))
+					v = "(omissis)";
+				o += item.Key + "=\"" + v + "\" ";
+			}
 			return o.Trim();
 		}
 

@@ -145,7 +145,7 @@ extern "C" {
 
 	void eddie_curl(const char* jRequest, unsigned int resultMaxLen, char* jResult)
 	{
-		json jsonRequest = json::parse(jRequest);
+		json jsonRequest;
 
 		json jsonResponse;
 
@@ -158,6 +158,8 @@ extern "C" {
 		{
 			try
 			{
+				jsonRequest = json::parse(jRequest);
+
 				std::string bufferHeaders;
 				std::string bufferBody;
 
@@ -180,7 +182,10 @@ extern "C" {
 
 				curl_easy_setopt(hcurl, CURLOPT_USERAGENT, std::string(jsonRequest["useragent"]).c_str());
 
-				curl_easy_setopt(hcurl, CURLOPT_CAINFO, std::string(jsonRequest["cacert"]).c_str());
+				// Empty cacert: use the default CA store of the TLS backend.
+				std::string cacert = jsonRequest["cacert"];
+				if (cacert != "")
+					curl_easy_setopt(hcurl, CURLOPT_CAINFO, cacert.c_str());
 
 				if (jsonRequest["iplayer"] == "4")
 					curl_easy_setopt(hcurl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -244,11 +249,24 @@ extern "C" {
 				curl_slist_free_all(resolveList);
 		}
 
-		std::string jResultStr = jsonResponse.dump();
-		if (jResultStr.size() > resultMaxLen)
-			return;
+		// No exception may leave this extern "C" function.
+		try
+		{
+			// Bytes that are not valid UTF-8 (response headers from a server or proxy) become U+FFFD instead of throwing.
+			std::string jResultStr = jsonResponse.dump(-1, ' ', false, json::error_handler_t::replace);
+			if (jResultStr.size() >= resultMaxLen) // no room for the terminating NUL
+				jResultStr = "{\"error\":\"Response too large\"}";
+			if (jResultStr.size() >= resultMaxLen)
+				return;
 
-		strcpy(jResult, jResultStr.c_str());
+			strcpy(jResult, jResultStr.c_str());
+		}
+		catch (...)
+		{
+			const char* jError = "{\"error\":\"Unable to encode the response\"}";
+			if (strlen(jError) < resultMaxLen)
+				strcpy(jResult, jError);
+		}
 	}
 #endif
 

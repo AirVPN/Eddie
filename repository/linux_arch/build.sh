@@ -70,15 +70,15 @@ function arch_env() {
 		if [ "${PROJECT}" = "cli" ]; then
 			sed -i "s|{@pkgdesc}|Eddie - VPN tunnel - CLI - prebuilt|g" PKGBUILD    
 			sed -i "s|{@pkgdepends}|(curl openvpn sudo)|g" PKGBUILD
-			sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10')|g" PKGBUILD
+			sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10')|g" PKGBUILD
 		elif [ "${PROJECT}" = "ui" ]; then
 			sed -i "s|{@pkgdesc}|Eddie - VPN tunnel - UI - prebuilt|g" PKGBUILD    
 			if [ "${LINE}" = "u" ]; then
-				sed -i "s|{@pkgdepends}|(curl openvpn sudo polkit libnotify gtk3 webkit2gtk-4.1 libayatana-appindicator)|g" PKGBUILD
-				sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10' gcc pkgconf gtk3 webkit2gtk-4.1 libayatana-appindicator desktop-file-utils)|g" PKGBUILD
+				sed -i "s|{@pkgdepends}|(curl openvpn sudo polkit libnotify gtk3 webkit2gtk-4.1 libayatana-appindicator libayatana-indicator)|g" PKGBUILD
+				sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10' gcc pkgconf gtk3 webkit2gtk-4.1 libayatana-appindicator desktop-file-utils)|g" PKGBUILD
 			else
-				sed -i "s|{@pkgdepends}|(curl openvpn sudo polkit libnotify libayatana-appindicator)|g" PKGBUILD
-				sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10' mono-msbuild mono desktop-file-utils)|g" PKGBUILD
+				sed -i "s|{@pkgdepends}|(curl openvpn sudo polkit libnotify libayatana-appindicator libayatana-indicator)|g" PKGBUILD
+				sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10' mono-msbuild mono desktop-file-utils)|g" PKGBUILD
 			fi
 		fi
 		sed -i "s|{@source}|git+file:///$2/|g" PKGBUILD    
@@ -109,15 +109,15 @@ function arch_env() {
 			if [ "${PROJECT}" = "cli" ]; then
 				sed -i "s|{@pkgdesc}|Eddie - VPN tunnel - CLI|g" PKGBUILD    
 				sed -i "s|{@pkgdepends}|(curl openvpn sudo)|g" PKGBUILD
-				sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10')|g" PKGBUILD
+				sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10')|g" PKGBUILD
 			else
 				sed -i "s|{@pkgdesc}|Eddie - VPN tunnel - UI|g" PKGBUILD    
 				if [ "${LINE}" = "u" ]; then
-					sed -i "s|{@pkgdepends}|(curl openvpn sudo polkit libnotify gtk3 webkit2gtk-4.1 libayatana-appindicator)|g" PKGBUILD
-					sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10' gcc pkgconf gtk3 webkit2gtk-4.1 libayatana-appindicator desktop-file-utils)|g" PKGBUILD
+					sed -i "s|{@pkgdepends}|(curl openvpn sudo polkit libnotify gtk3 webkit2gtk-4.1 libayatana-appindicator libayatana-indicator)|g" PKGBUILD
+					sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10' gcc pkgconf gtk3 webkit2gtk-4.1 libayatana-appindicator desktop-file-utils)|g" PKGBUILD
 				else
-					sed -i "s|{@pkgdepends}|(mono curl openvpn sudo polkit libnotify libayatana-appindicator)|g" PKGBUILD
-					sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10' mono-msbuild mono desktop-file-utils)|g" PKGBUILD
+					sed -i "s|{@pkgdepends}|(mono curl openvpn sudo polkit libnotify libayatana-appindicator libayatana-indicator)|g" PKGBUILD
+					sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10' mono-msbuild mono desktop-file-utils)|g" PKGBUILD
 				fi
 			fi
 			sed -i "s|{@source}|git+https://github.com/AirVPN/Eddie.git|g" PKGBUILD    
@@ -141,15 +141,15 @@ function arch_env() {
 			if [ "${PROJECT}" = "cli" ]; then
 				sed -i "s|{@pkgdesc}|Eddie - VPN tunnel - CLI|g" PKGBUILD    
 				sed -i "s|{@pkgdepends}|(curl openvpn sudo)|g" PKGBUILD
-				sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10')|g" PKGBUILD
+				sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10')|g" PKGBUILD
 			else
 				sed -i "s|{@pkgdesc}|Eddie - VPN tunnel - UI|g" PKGBUILD
 				if [ "${LINE}" = "u" ]; then
-					sed -i "s|{@pkgdepends}|(curl openvpn sudo polkit libnotify gtk3 webkit2gtk-4.1 libayatana-appindicator)|g" PKGBUILD
-					sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10' gcc pkgconf gtk3 webkit2gtk-4.1 libayatana-appindicator desktop-file-utils)|g" PKGBUILD
+					sed -i "s|{@pkgdepends}|(curl openvpn sudo polkit libnotify gtk3 webkit2gtk-4.1 libayatana-appindicator libayatana-indicator)|g" PKGBUILD
+					sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10' gcc pkgconf gtk3 webkit2gtk-4.1 libayatana-appindicator desktop-file-utils)|g" PKGBUILD
 				else
-					sed -i "s|{@pkgdepends}|(mono curl openvpn sudo polkit libnotify libayatana-appindicator)|g" PKGBUILD
-					sed -i "s|{@pkgmakedepends}|(git cmake patchelf 'dotnet-runtime>=10' 'dotnet-sdk>=10' mono-msbuild mono desktop-file-utils)|g" PKGBUILD
+					sed -i "s|{@pkgdepends}|(mono curl openvpn sudo polkit libnotify libayatana-appindicator libayatana-indicator)|g" PKGBUILD
+					sed -i "s|{@pkgmakedepends}|(git cmake 'dotnet-runtime>=10' 'dotnet-sdk>=10' mono-msbuild mono desktop-file-utils)|g" PKGBUILD
 				fi
 			fi
 			sed -i "s|{@source}|https://github.com/AirVPN/Eddie/archive/${VERSIONSTABLE}.tar.gz|g" PKGBUILD    

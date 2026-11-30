@@ -34,13 +34,16 @@ protected:
 	virtual bool ServiceUninstall();
 
 	virtual std::string SystemWideDataPath();
+	virtual std::string GetStateDir();
 
 	// Virtual Pure, OS
 protected:
 	virtual std::string GetProcessPathCurrent();
 	virtual std::string GetProcessPathOfId(int pid);
+	virtual std::string GetUserNameOfId(const std::string& userId);
 	virtual std::string GetPrivilegedDataDir();
 	virtual int GetSocketPeerPid(HSOCKET s);
+	virtual bool GetSocketPeerUid(HSOCKET s, uid_t& uid);
 
 private:
 
@@ -48,6 +51,7 @@ private:
 	bool m_hasSystemdResolved = false;
 
 	// Private
+	void NetlockStateMoveLegacy();
 	std::string IptablesExecutable(const std::string& compatibility, const std::string& layer, const std::string& action, const bool throwException = true);
 	std::string IptablesExec(const std::string& path, const std::vector<std::string>& args, const bool stdinWrite, const std::string stdinBody);
 	std::string NftablesSearchHandle(const std::string& rulesList, const std::string& comment);

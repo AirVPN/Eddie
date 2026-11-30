@@ -30,12 +30,12 @@ FILES="${FILES} $BASEPATH/src/main.cpp"
 echo "Building eddie-tray - Config: $CONFIG"
 
 echo "Building eddie-tray - If compilation errors occur, remember libayatana-appindicator3-dev package is required."
-export LDFLAGS="-Wl,-rpath=."
-g++ "$BASEPATH/main.cpp" -fPIC -o "$BASEPATH/bin/eddie-tray" `pkg-config --cflags gtk+-3.0 ayatana-appindicator3-0.1` `pkg-config --libs gtk+-3.0 ayatana-appindicator3-0.1` 
+# RUNPATH $ORIGIN set by the linker: patchelf --set-rpath adds a segment that, with old patchelf versions, is 4 KB
+# aligned and overwrites the .bss on kernels with 16 KB or 64 KB pages.
+g++ "$BASEPATH/main.cpp" -fPIC -o "$BASEPATH/bin/eddie-tray" `pkg-config --cflags gtk+-3.0 ayatana-appindicator3-0.1` -Wl,--as-needed `pkg-config --libs gtk+-3.0 ayatana-appindicator3-0.1` -Wl,--enable-new-dtags,-rpath,'$ORIGIN'
 
-strip -S --strip-unneeded "$BASEPATH/bin/eddie-tray" 
+strip -S --strip-unneeded "$BASEPATH/bin/eddie-tray"
 chmod a+x "$BASEPATH/bin/eddie-tray"
-patchelf --set-rpath '$ORIGIN' "$BASEPATH/bin/eddie-tray"
 
 echo "Building eddie-tray - Done"
 exit 0

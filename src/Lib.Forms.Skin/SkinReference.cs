@@ -30,6 +30,8 @@ namespace Eddie.Forms.Skin
 	{
 		public static string FontName = "";
 		public static float FontSize = 0;
+		public const float FontSizeMin = 4; // points; a user size outside FontSizeMin-FontSizeMax is ignored
+		public const float FontSizeMax = 100;
 		private static SkinJson m_jsonSkin;
 
 		private static Dictionary<string, Font> GdiCacheFonts = new Dictionary<string, Font>();
@@ -85,6 +87,23 @@ namespace Eddie.Forms.Skin
 			GdiCacheFonts.Clear();
 		}
 
+		public static bool IsFontSizeValid(double size)
+		{
+			return (double.IsNaN(size) == false) && (double.IsInfinity(size) == false) && (size >= FontSizeMin) && (size <= FontSizeMax);
+		}
+
+		// Value of gui.font.normal.size: invariant culture, else the current culture (2.27.2 and older wrote the
+		// size chosen in Settings in the current culture, e.g. "9,75"); 0 (not set) when it is not a number.
+		public static float ParseFontSize(string value)
+		{
+			float size;
+			if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out size))
+				return size;
+			if (float.TryParse(value, NumberStyles.Float, CultureInfo.CurrentCulture, out size))
+				return size;
+			return 0;
+		}
+
 		public Font GetFontEx(string name)
 		{
 			if (GdiCacheFonts.ContainsKey(name))
@@ -99,17 +118,19 @@ namespace Eddie.Forms.Skin
 					fontSize = name.Substring(name.IndexOf(',') + 1).Trim();
 				}
 
+				// User size when set and valid (0 means not set), else the system size, else 10.
 				double userBaseSize = FontSize;
-				if (userBaseSize == 0)
+				if (IsFontSizeValid(userBaseSize) == false)
 				{
+					userBaseSize = 0;
 					string systemFont = SkinUtils.GetSystemFont();
 					int posSize = systemFont.IndexOf(",", StringComparison.InvariantCulture);
 
 					string strSize = systemFont.Substring(posSize + 1);
 					if (posSize != -1)
-						double.TryParse(strSize, out userBaseSize);
+						double.TryParse(strSize, NumberStyles.Float, CultureInfo.InvariantCulture, out userBaseSize);
 
-					if (userBaseSize == 0)
+					if (IsFontSizeValid(userBaseSize) == false)
 						userBaseSize = 10;
 				}
 
@@ -141,8 +162,24 @@ namespace Eddie.Forms.Skin
 
 				string name2 = fontName + "," + fontSize;
 
-				FontConverter fontConverter = new FontConverter();
-				Font f = fontConverter.ConvertFromInvariantString(name2) as Font;
+				Font f = null;
+				try
+				{
+					FontConverter fontConverter = new FontConverter();
+					f = fontConverter.ConvertFromInvariantString(name2) as Font;
+				}
+				catch (Exception)
+				{
+				}
+
+				if (f == null)
+				{
+					float fallbackSize;
+					if ((float.TryParse(fontSize.Replace("pt", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out fallbackSize) == false) || (float.IsNaN(fallbackSize)) || (float.IsInfinity(fallbackSize)) || (fallbackSize <= 0))
+						fallbackSize = (float)userBaseSize;
+					f = new Font(FontFamily.GenericSansSerif, fallbackSize);
+				}
+
 				GdiCacheFonts[name] = f;
 
 				return f;

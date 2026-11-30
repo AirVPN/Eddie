@@ -28,7 +28,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <sys/prctl.h> // for prctl()
 #include <sys/types.h> // for signal()
 #include <signal.h> // for signal()
 
@@ -45,17 +44,31 @@
 std::string serviceName = "eddie-elevated";
 std::string serviceDesc = "Eddie VPN Elevation";
 std::string serviceLauncherPath = "/sbin/eddie-vpn-service-launcher";
+std::string systemWideDataPathOld = "/sbin/eddie-vpn.dat"; // data file of versions before 2.27.3
 std::string systemdPath = "/usr/lib/systemd/system";
 std::string systemdRunPath = "/run/systemd/system"; // present only when systemd is the running init
 std::string systemdUnitName = serviceName + ".service";
 std::string systemdUnitPath = systemdPath + "/" + systemdUnitName;
 
+static void SignalNoop(int)
+{
+}
+
 int Impl::Main()
 {
-	signal(SIGINT, SIG_IGN); // If Eddie is executed as terminal, and receive a Ctrl+C, elevated are terminated before child process (if 'spot'). Need a better solution.
+	// A Ctrl+C in the terminal running Eddie does not end the helper before its child processes. Caught, not ignored:
+	// an ignored signal is inherited by exec'd children, and OpenVPN would then miss a SIGINT sent before it installs
+	// its own handlers; a caught signal reverts to the default in exec'd children.
+	signal(SIGINT, SignalNoop);
 	signal(SIGHUP, SIG_IGN); // Signal of reboot, ignore, container will manage it
 
-	prctl(PR_SET_PDEATHSIG, SIGHUP); // Any child process will be killed if this process died, Linux specific
+	// A write to a closed IPC socket or child pipe returns EPIPE instead of terminating the process. A caught signal
+	// reverts to the default in exec'd children; an inherited SIG_IGN (for example from the service manager) is kept.
+	struct sigaction sigpipeCurrent;
+	if ((sigaction(SIGPIPE, NULL, &sigpipeCurrent) == 0) && (sigpipeCurrent.sa_handler == SIG_DFL))
+		signal(SIGPIPE, SignalNoop);
+
+	StopSignalInstall();
 
 	std::string systemctlPath = FsLocateExecutable("systemctl", false);
 	m_hasSystemd = (systemctlPath != ""
@@ -63,6 +76,11 @@ int Impl::Main()
 		&& FsDirectoryExists(systemdRunPath));
 	m_hasSystemdResolved = (m_hasSystemd
 		&& ExecEx(systemctlPath, { "is-active", "--quiet", "systemd-resolved" }).exit == 0);
+
+	// The data file of versions before 2.27.3 held only the lists of hashes, stored again at every spot start and at
+	// the install of the service: removed, not read.
+	if (FsFileExists(systemWideDataPathOld))
+		FsFileDelete(systemWideDataPathOld);
 
 	return IPosix::Main();
 }
@@ -305,7 +323,7 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 
 					if (FsFileWriteText("/etc/resolv.conf", resolvConfExpected) == false)
 						ThrowException("resolv.conf write fail");
-					// Intentional: world-readable resolv.conf (644) — required for system-wide DNS resolution.
+					// Intentional: world-readable resolv.conf (644), required for system-wide DNS resolution.
 					chmod("/etc/resolv.conf", S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
 
 					LogRemote("DNS of the system switched to VPN DNS - via /etc/resolv.conf");
@@ -550,38 +568,53 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 
 		std::string nft = FsLocateExecutable("nft");
 
+		NetlockStateMoveLegacy();
+
 		std::string pathBackup = FsStatePath("netlock_nftables_backup.nft");
 
 		std::string result = "";
 
-		if (FsFileExists(pathBackup))
+		// Current ruleset
+		ExecResult execResultCurrent = ExecEx(nft, { "list", "ruleset" });
+		if (execResultCurrent.exit != 0)
+			ThrowException("nft issue: " + GetExecResultReport(execResultCurrent));
+
+		// A lock is in the ruleset when it has the rules the client marks with these comments.
+		bool lockPresent = (StringContain(execResultCurrent.out, "eddie_ip_filter_OUTPUT_latest_rule")) ||
+			(StringContain(execResultCurrent.out, "eddie_ip6_filter_OUTPUT_latest_rule"));
+
+		if ((FsFileExists(pathBackup)) && (lockPresent))
 		{
-			ThrowException("Unexpected: Already active");
+			// A lock that was never deactivated (for example the helper was stopped while it was active): the
+			// saved file holds the rules of before that lock and is kept, the rules below replace the lock.
+			LogRemote("Network Lock: found active, its rules are replaced; the firewall rules saved before it are kept");
 		}
 		else
 		{
+			// A saved file without a lock in the ruleset was left by a lock that is gone (ruleset flushed by
+			// another program, or a file of a version that kept it across a restart of the system).
+			if (FsFileExists(pathBackup))
+				LogRemote("Network Lock: the firewall rules saved by a previous activation are discarded, the lock is not in the firewall");
+
 			// Backup of current
-			std::vector<std::string> args;
-
-			ExecResult execResultBackup = ExecEx(nft, { "list", "ruleset" });
-			if (execResultBackup.exit != 0)
-				ThrowException("nft issue: " + GetExecResultReport(execResultBackup));
-
-			FsWriteRootOnlyStateFile("netlock_nftables_backup.nft", execResultBackup.out);
-
-			// Apply new
-			std::string path = FsWriteRootOnlyRuntimeFile("netlock_nftables_apply.nft", params["rules"]);
-			ExecResult execResultApply = ExecEx(nft, { "-f", path });
-			FsFileDelete(path);
-			if (execResultApply.exit != 0)
-				ThrowException("nft issue: " + GetExecResultReport(execResultApply));
+			FsWriteRootOnlyStateFile("netlock_nftables_backup.nft", execResultCurrent.out);
 		}
+
+		// Apply new
+		std::string path = FsWriteRootOnlyRuntimeFile("netlock_nftables_apply.nft", params["rules"]);
+		ExecResult execResultApply = ExecEx(nft, { "-f", path });
+		FsFileDelete(path);
+		if (execResultApply.exit != 0)
+			ThrowException("nft issue: " + GetExecResultReport(execResultApply));
 
 		ReplyCommand(commandId, StringTrim(result));
 	}
 	else if (command == "netlock-nftables-deactivate")
 	{
 		std::string nft = FsLocateExecutable("nft");
+
+		NetlockStateMoveLegacy();
+
 		std::string path = FsStatePath("netlock_nftables_backup.nft");
 
 		if (FsFileExists(path))
@@ -695,14 +728,7 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 				args.push_back("position");
 				args.push_back(handle);
 				args.push_back(layer);
-
-				if (params["direction"] == "in")
-					args.push_back("saddr");
-				else if (params["direction"] == "out")
-					args.push_back("daddr");
-				else
-					ThrowException("Unknown direction");
-
+				args.push_back("daddr");
 				args.push_back(StringEnsureCidr(params["cidr"]));
 
 				args.push_back("ct");
@@ -983,47 +1009,49 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 	{
 		std::string compatibility = params["compatibility"];
 
+		NetlockStateMoveLegacy();
+
 		std::string pathIPv4 = FsStatePath("netlock_iptables_backup_ipv4.txt");
 		std::string pathIPv6 = FsStatePath("netlock_iptables_backup_ipv6.txt");
 		
 		std::string result = "";
 
-		if ((FsFileExists(pathIPv4)) || (FsFileExists(pathIPv6)))
-		{
-			ThrowException("Unexpected: Already active");
-		}
-		else
-		{
-			// Backup of current
-			std::vector<std::string> args;
+		std::vector<std::string> args;
 
-			if (params.count("rules-ipv4") > 0)
-			{
-				std::string backupIPv4 = IptablesExec(IptablesExecutable(compatibility, "ipv4", "save"), args, false, "");
-				if (StringContain(backupIPv4, "*filter") == false)
-					ThrowException("iptables don't reply, probably kernel modules issue");
-				FsWriteRootOnlyStateFile("netlock_iptables_backup_ipv4.txt", backupIPv4);
-			}
-			if (params.count("rules-ipv6") > 0)
-			{
-				std::string backupIPv6 = IptablesExec(IptablesExecutable(compatibility, "ipv6", "save"), args, false, "");
-				if (StringContain(backupIPv6, "*filter") == false)
-					ThrowException("ip6tables don't reply, probably kernel modules issue");
-				FsWriteRootOnlyStateFile("netlock_iptables_backup_ipv6.txt", backupIPv6);
-			}
-			
-			// Apply new
-			if (params.count("rules-ipv4") > 0)
-				result += IptablesExec(IptablesExecutable(compatibility, "ipv4", "restore"), args, true, params["rules-ipv4"]);
-			if (params.count("rules-ipv6") > 0)
-				result += IptablesExec(IptablesExecutable(compatibility, "ipv6", "restore"), args, true, params["rules-ipv6"]);
+		// A saved file found here is of a lock that was never deactivated (for example the helper was stopped
+		// while it was active): it holds the rules of before that lock and is kept, the rules below replace the lock.
+		if ((FsFileExists(pathIPv4)) || (FsFileExists(pathIPv6)))
+			LogRemote("Network Lock: firewall rules saved by a previous activation found and kept, the rules of the lock are loaded again");
+
+		// Backup of current
+		if ((params.count("rules-ipv4") > 0) && (FsFileExists(pathIPv4) == false))
+		{
+			std::string backupIPv4 = IptablesExec(IptablesExecutable(compatibility, "ipv4", "save"), args, false, "");
+			if (StringContain(backupIPv4, "*filter") == false)
+				ThrowException("iptables don't reply, probably kernel modules issue");
+			FsWriteRootOnlyStateFile("netlock_iptables_backup_ipv4.txt", backupIPv4);
 		}
+		if ((params.count("rules-ipv6") > 0) && (FsFileExists(pathIPv6) == false))
+		{
+			std::string backupIPv6 = IptablesExec(IptablesExecutable(compatibility, "ipv6", "save"), args, false, "");
+			if (StringContain(backupIPv6, "*filter") == false)
+				ThrowException("ip6tables don't reply, probably kernel modules issue");
+			FsWriteRootOnlyStateFile("netlock_iptables_backup_ipv6.txt", backupIPv6);
+		}
+
+		// Apply new
+		if (params.count("rules-ipv4") > 0)
+			result += IptablesExec(IptablesExecutable(compatibility, "ipv4", "restore"), args, true, params["rules-ipv4"]);
+		if (params.count("rules-ipv6") > 0)
+			result += IptablesExec(IptablesExecutable(compatibility, "ipv6", "restore"), args, true, params["rules-ipv6"]);
 
 		ReplyCommand(commandId, StringTrim(result));
 	}
 	else if (command == "netlock-iptables-deactivate")
 	{
 		std::string compatibility = params["compatibility"];
+
+		NetlockStateMoveLegacy();
 
 		std::string pathIPv4 = FsStatePath("netlock_iptables_backup_ipv4.txt");
 		std::string pathIPv6 = FsStatePath("netlock_iptables_backup_ipv6.txt");
@@ -1134,7 +1162,7 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 
 		std::string output = "";
 
-		if (params["action"] == "add") // Add only, Del not implemented yet, need handle detection because iptables-style is not yet implemented: https://wiki.nftables.org/wiki-nftables/index.php/Simple_rule_management#Removing_rules
+		if (params["action"] == "add")
 		{
 			for (int l = 0; l < nCommands; l++)
 			{
@@ -1145,6 +1173,26 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 					args = &args2;
 
 				output += IptablesExec(path, *args, stdinWrite, stdinBody);
+			}
+		}
+		else
+		{
+			for (int l = 0; l < nCommands; l++)
+			{
+				std::vector<std::string>* args;
+				if (l == 0)
+					args = &args1;
+				else
+					args = &args2;
+
+				// A rule already missing is not an error.
+				try
+				{
+					IptablesExec(path, *args, stdinWrite, stdinBody);
+				}
+				catch (const std::exception&)
+				{
+				}
 			}
 		}
 
@@ -1282,11 +1330,9 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 		if (interfaceId.empty())
 			ThrowException("Invalid interface name");
 
-		std::string keypairStopRequest = "wireguard_stop_" + id;
-
 		if (action == "stop")
 		{
-			m_keypair[keypairStopRequest] = "stop";
+			WireGuardStopRequest(id);
 		}
 		else if (action == "start")
 		{
@@ -1300,6 +1346,8 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 			{
 				unsigned long handshakeTimeoutFirst = StringToULong(params["handshake_timeout_first"]);
 				unsigned long handshakeTimeoutConnected = StringToULong(params["handshake_timeout_connected"]);
+
+				WireGuardSession wireguardSession(this, id);
 
 				try
 				{
@@ -1495,7 +1543,7 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 						}
 
 						// Check stop requested
-						if (m_keypair.find(keypairStopRequest) != m_keypair.end())
+						if (WireGuardIsStopRequested(id))
 						{
 							ReplyCommand(commandId, "log:stop-requested");
 							break;
@@ -1517,8 +1565,6 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 
 				if (wg_del_device(interfaceId.c_str()) < 0)
 					LogRemote("WireGuard > Unable to delete device");
-
-				m_keypair.erase(keypairStopRequest);
 
 				ReplyCommand(commandId, "log:stop");
 			}			
@@ -1561,28 +1607,26 @@ bool Impl::ServiceInstall()
 		std::string elevatedPath = GetProcessPathCurrent();
 
 		std::string serviceExecStart = "";
-		if (IsSecureServiceLocation(elevatedPath))
+		if (CanRunInPlace())
 		{
+			ServiceDirRemove();
 			serviceExecStart = "\"" + elevatedPath + "\" \"mode=service\"";
 		}
 		else
 		{
-			std::string elevatedLauncherOrig = GetProcessPathCurrent() + "-service";
-			if (FsFileCopy(elevatedLauncherOrig, serviceLauncherPath) == false)
-				return false;			
-			if (chown(serviceLauncherPath.c_str(), 0, 0) == -1)
-				return false;
-			if (chmod(serviceLauncherPath.c_str(), 0700) == -1)
-				return false;
-			if (IsSecureServiceLocation(serviceLauncherPath) == false)
+			// The service runs a copy of the helper and of the tools, see IBase::ServiceDirPrepare.
+			std::string elevatedCopy = ServiceDirPrepare();
+			if (elevatedCopy == "")
 				return false;
 
-			// The launcher injects "mode=service" itself and forwards any further argument.
-			serviceExecStart = "\"" + serviceLauncherPath + "\" \"" + elevatedPath + "\"";
-		}				
+			serviceExecStart = "\"" + elevatedCopy + "\" \"mode=service\"";
+		}
 
-		// The runtime client->elevated gate reads integrity_service in both branches, so the
-		// snapshot must be stored regardless of whether a service launcher is used.
+		// Launcher installed by versions before 2.27.3.
+		if (FsFileExists(serviceLauncherPath))
+			FsFileDelete(serviceLauncherPath);
+
+		// List of hashes of the folder this service is installed from, read by the client gate.
 		if (IntegrityCheckUpdate("service") == false)
 			return false;
 
@@ -1629,7 +1673,7 @@ bool Impl::ServiceInstall()
 		LogLocal("Can't create service in this OS");
 	}
 
-	// Intentional: return true when no systemd — false breaks deb postinst on non-service distros.
+	// Intentional: return true when no systemd; false breaks deb postinst on non-service distros.
 	return true;
 }
 
@@ -1646,10 +1690,13 @@ bool Impl::ServiceUninstall()
 		FsFileDelete(systemdUnitPath);
 	}
 
+	// Launcher installed by versions before 2.27.3.
 	if (FsFileExists(serviceLauncherPath))
 	{
 		FsFileDelete(serviceLauncherPath);
 	}
+
+	ServiceDirRemove();
 
 	IntegrityCheckClean("service");
 
@@ -1660,7 +1707,14 @@ bool Impl::ServiceUninstall()
 
 std::string Impl::SystemWideDataPath()
 {
-	return "/sbin/eddie-vpn.dat";
+	return GetPrivilegedDataDir() + "/eddie-vpn.dat";
+}
+
+std::string Impl::GetStateDir()
+{
+	// /run/eddie-vpn/state. Its files are the firewall rules found when Network Lock was activated; /run is
+	// emptied at every boot, as the rules of the kernel are.
+	return GetIpcRuntimeDir() + "/state";
 }
 
 // --------------------------
@@ -1693,48 +1747,33 @@ std::string Impl::GetProcessPathOfId(int pid)
 	else if (length >= FILENAME_MAX)
 		return "";
 	else
+		return std::string(fullPath, length);
+}
+
+std::string Impl::GetUserNameOfId(const std::string& userId)
+{
+	// Read from /etc/passwd (name:password:uid:...): this helper is linked statically, where the getpw*
+	// functions depend on the NSS libraries of the running system. A user known only to a directory
+	// service has no name here.
+	std::istringstream passwd(FsFileReadText("/etc/passwd"));
+	std::string line;
+	while (std::getline(passwd, line))
 	{
-		std::string path = std::string(fullPath, length);
+		size_t nameEnd = line.find(':');
+		if (nameEnd == std::string::npos)
+			continue;
+		size_t passwordEnd = line.find(':', nameEnd + 1);
+		if (passwordEnd == std::string::npos)
+			continue;
+		size_t uidEnd = line.find(':', passwordEnd + 1);
+		if (uidEnd == std::string::npos)
+			continue;
 
-		// Exception: If mono, detect Assembly path
-		bool isMono = false;
-		std::string pathMono1 = FsLocateExecutable("mono-sgen", false);
-		if ((pathMono1 != "") && (StringStartsWith(path, pathMono1)))
-			isMono = true;
-		std::string pathMono2 = FsLocateExecutable("mono", false);
-		if ((pathMono2 != "") && (StringStartsWith(path, pathMono2)))
-			isMono = true;
-		if (isMono)
-		{
-			path = "";
-			std::string procCmdLinePath = "/proc/" + std::to_string(pid) + "/cmdline";
-			if (FsFileExists(procCmdLinePath))
-			{
-				std::string cmdline = GetCmdlineOfProcessId(pid);
-				std::vector<std::string> fields = StringToVector(cmdline, ' ', false);
-				if (fields.size() >= 2)
-				{
-					for (uint f = 1; f < fields.size(); f++)
-					{
-						if (StringStartsWith(fields[f], "-") == false)
-						{
-							path = fields[f];
-
-							// Maybe relative to pid
-							if (FsFileExists(path) == false)
-							{
-								path = FsGetRealPath(GetWorkingDirOfProcessId(pid) + FsPathSeparator + path);
-							}
-
-							break;
-						}
-					}
-				}
-			}
-		}
-
-		return path;
+		if (line.substr(passwordEnd + 1, uidEnd - passwordEnd - 1) == userId)
+			return line.substr(0, nameEnd);
 	}
+
+	return "";
 }
 
 std::string Impl::GetPrivilegedDataDir()
@@ -1751,9 +1790,43 @@ int Impl::GetSocketPeerPid(HSOCKET s)
 	return peerCred.pid;
 }
 
+bool Impl::GetSocketPeerUid(HSOCKET s, uid_t& uid)
+{
+	struct ucred peerCred;
+	socklen_t peerCredLen = sizeof(peerCred);
+	if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &peerCred, &peerCredLen) != 0)
+		return false;
+	uid = peerCred.uid;
+	return true;
+}
+
 // --------------------------
 // Private
 // --------------------------
+
+void Impl::NetlockStateMoveLegacy()
+{
+	// Versions 2.26.1 - 2.27.2 saved the rules found at the activation of Network Lock in /var/lib/eddie-vpn/state.
+	// A file found there is moved to the state directory, where the netlock commands look for it.
+	std::string legacyDir = GetPrivilegedDataDir() + "/state";
+	if ((FsDirectoryExists(legacyDir) == false) || (FsDirectoryIsRootOnly(legacyDir) == false))
+		return;
+
+	const char* names[] = { "netlock_nftables_backup.nft", "netlock_iptables_backup_ipv4.txt", "netlock_iptables_backup_ipv6.txt" };
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+	{
+		std::string legacyPath = legacyDir + "/" + names[i];
+		if (FsFileExists(legacyPath) == false)
+			continue;
+
+		if (FsFileExists(FsStatePath(names[i])) == false)
+			FsWriteRootOnlyStateFile(names[i], FsFileReadText(legacyPath));
+
+		FsFileDelete(legacyPath);
+	}
+
+	FsDirectoryDelete(legacyDir, false);
+}
 
 std::string Impl::IptablesExecutable(const std::string& compatibility, const std::string& layer, const std::string& action, const bool throwException)
 {

@@ -31,17 +31,18 @@ protected:
 	virtual std::vector<std::string> GetNetworkInterfacesNames();	
 
 	virtual std::string SystemWideDataPath();
-	void AddTorCookiePaths(const std::string& torPath, const std::string& username, std::vector<std::string>& result);
+	virtual std::string GetServiceDir();
 
 	// Virtual Pure, OS
 protected:
 	virtual std::string GetProcessPathOfId(int pid);
+	virtual std::string GetUserNameOfId(const std::string& userId);
 	virtual pid_t GetParentProcessId(pid_t pid);
-	virtual pid_t GetProcessIdOfName(const std::string& name);
 	virtual std::string StringEnsureInterfaceName(const std::string& str);
 	virtual std::string GetPrivilegedDataDir();
 	virtual std::string GetIpcRuntimeDir();
 	virtual int GetSocketPeerPid(HSOCKET s);
+	virtual bool GetSocketPeerUid(HSOCKET s, uid_t& uid);
 
 private:
 	// Private

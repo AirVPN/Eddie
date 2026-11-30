@@ -1,6 +1,6 @@
 // <eddie_source_header>
 // This file is part of Eddie/AirVPN software.
-// Copyright (C)2014-2026 AirVPN (support@airvpn.org) / https://airvpn.org )
+// Copyright (C)2014-2026 AirVPN (support@airvpn.org) / https://airvpn.org
 //
 // Eddie is free software: you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -641,7 +641,7 @@ namespace Eddie.UI.Cocoa.Osx
 
 			GuiUtils.SetCheck(ChkGeneralStartLast, o.GetBool("servers.startlast"));
 			GuiUtils.SetCheck(ChkGeneralOsxVisible, o.GetBool("gui.osx.visible"));
-			// GuiUtils.SetCheck (ChkGeneralOsxDock, o.GetBool ("gui.osx.dock")); // See this FAQ: https://airvpn.org/topic/13331-its-possible-to-hide-the-icon-in-dock-bar-under-os-x/
+			// GuiUtils.SetCheck (ChkGeneralOsxDock, o.GetBool ("gui.osx.dock"));
 			GuiUtils.SetCheck(ChkUiSystemBarShowInfo, o.GetBool("gui.osx.sysbar.show_info"));
 			GuiUtils.SetCheck(ChkUiSystemBarShowSpeed, o.GetBool("gui.osx.sysbar.show_speed"));
 			GuiUtils.SetCheck(ChkUiSystemBarShowServer, o.GetBool("gui.osx.sysbar.show_server"));
@@ -1057,7 +1057,7 @@ namespace Eddie.UI.Cocoa.Osx
 
 			o.SetBool("servers.startlast", GuiUtils.GetCheck(ChkGeneralStartLast));
 			o.SetBool("gui.osx.visible", GuiUtils.GetCheck(ChkGeneralOsxVisible));
-			// o.SetBool ("gui.osx.dock", GuiUtils.GetCheck (ChkGeneralOsxDock)); // See this FAQ: https://airvpn.org/topic/13331-its-possible-to-hide-the-icon-in-dock-bar-under-os-x/
+			// o.SetBool ("gui.osx.dock", GuiUtils.GetCheck (ChkGeneralOsxDock));
 
 			o.SetBool("gui.osx.sysbar.show_info", GuiUtils.GetCheck(ChkUiSystemBarShowInfo));
 			o.SetBool("gui.osx.sysbar.show_speed", GuiUtils.GetCheck(ChkUiSystemBarShowSpeed));

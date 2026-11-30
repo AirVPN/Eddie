@@ -158,6 +158,16 @@ elif [ $PROJECT = "ui" ]; then
         
         cd ${TARGETBINDIR}
 
+        # aarch64: kernels with 16 KB or 64 KB pages refuse the 4 KB aligned offset of the first embedded file;
+        # bundle with a copy of the target whose runtime is padded so that the first file is at 64 KB, then check it.
+        MKBUNDLETARGET=(--cross "${MKBUNDLECROSSTARGET}")
+        if [ $ARCH = "aarch64" ]; then
+            MKBUNDLESDK="${TARGETDIR}_mkbundle-sdk"
+            rm -rf "${MKBUNDLESDK}"
+            bash "${SCRIPTDIR}/mkbundle/mkbundle-align.sh" sdk "${HOME}/.mono/targets/${MKBUNDLECROSSTARGET}" "${MKBUNDLESDK}"
+            MKBUNDLETARGET=(--sdk "${MKBUNDLESDK}")
+        fi
+
         # Using '-L /usr/lib/mono/4.5' cause mscorlib mismatch
         #mkbundle eddie-ui.exe -o eddie-${PROJECT} --cross ${MKBUNDLECROSSTARGET} --i18n all -L /usr/local/lib/mono/4.5 --config ${SCRIPTDIR}/mkbundle.config --library ${SCRIPTDIR}/mkbundle/${ARCH}/libMonoPosixHelper.so --library ${SCRIPTDIR}/mkbundle/${ARCH}/libgdiplus.so.0 --library /usr/lib/libmono-native.so
 
@@ -169,7 +179,12 @@ elif [ $PROJECT = "ui" ]; then
         # Gentoo: libmono-native.so issue (reported by @overmorrow)
         # - Unresolved.
         # - Solution: mono-runtime-common as dependencies, but 'portable' don't work standalone.  
-        mkbundle eddie-ui.exe -o eddie-${PROJECT} --cross ${MKBUNDLECROSSTARGET} --i18n all --simple --no-machine-config --config ${SCRIPTDIR}/mkbundle/dllmap.config --deps --library ${SCRIPTDIR}/mkbundle/${ARCH}/libgdiplus.so.0 --library ${SCRIPTDIR}/mkbundle/${ARCH}/libmono-native.so --library ${SCRIPTDIR}/mkbundle/${ARCH}/libMonoPosixHelper.so
+        mkbundle eddie-ui.exe -o eddie-${PROJECT} "${MKBUNDLETARGET[@]}" --i18n all --simple --no-machine-config --config ${SCRIPTDIR}/mkbundle/dllmap.config --deps --library ${SCRIPTDIR}/mkbundle/${ARCH}/libgdiplus.so.0 --library ${SCRIPTDIR}/mkbundle/${ARCH}/libmono-native.so --library ${SCRIPTDIR}/mkbundle/${ARCH}/libMonoPosixHelper.so
+
+        if [ $ARCH = "aarch64" ]; then
+            bash "${SCRIPTDIR}/mkbundle/mkbundle-align.sh" check "eddie-${PROJECT}"
+            rm -rf "${MKBUNDLESDK}"
+        fi
 
         rm -f ${TARGETBINDIR}/eddie-ui.exe # Linked with mkbundle
         rm -f ${TARGETBINDIR}/App.Forms.Linux.exe # Linked with mkbundle

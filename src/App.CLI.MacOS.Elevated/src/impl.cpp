@@ -26,6 +26,7 @@
 #include <regex>
 #include <unistd.h>
 #include <libproc.h>
+#include <pwd.h> // getpwuid_r
 //#include <mach-o/dyld.h>
 
 #include <sys/types.h> // for signal()
@@ -38,14 +39,32 @@
 
 std::string serviceName = "eddie-elevated";
 std::string serviceDesc = "Eddie VPN Elevation";
-std::string serviceLauncherPath = "/Library/PrivilegedHelperTools/website.eddie.Helper";
+std::string serviceLauncherPath = "/Library/PrivilegedHelperTools/website.eddie.Helper"; // launcher of versions before 2.27.3
+std::string systemWideDataPathOld = "/Library/PrivilegedHelperTools/website.eddie.Helper.dat"; // data file of versions before 2.27.3
 std::string launchdPath = "/Library/LaunchDaemons/org.airvpn.eddie.ui.elevated.plist";
+
+static void SignalNoop(int)
+{
+}
 
 int Impl::Main()
 {
-	signal(SIGINT, SIG_IGN); // See comment in Linux implementation
+	signal(SIGINT, SignalNoop); // See comment in Linux implementation
+
+	// A write to a closed IPC socket or child pipe returns EPIPE instead of terminating the process. A caught signal
+	// reverts to the default in exec'd children; an inherited SIG_IGN is kept.
+	struct sigaction sigpipeCurrent;
+	if ((sigaction(SIGPIPE, NULL, &sigpipeCurrent) == 0) && (sigpipeCurrent.sa_handler == SIG_DFL))
+		signal(SIGPIPE, SignalNoop);
+
+	StopSignalInstall();
 
 	setuid(0); // RootLauncher::AuthorizationExecuteWithPrivileges run elevated with superuser, but without change uid. Forced here.
+
+	// The data file of versions before 2.27.3 held only the lists of hashes, stored again at every spot start and at
+	// the install of the service: removed, not read.
+	if (FsFileExists(systemWideDataPathOld))
+		FsFileDelete(systemWideDataPathOld);
 
 	return IBSD::Main();
 }
@@ -300,6 +319,21 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 	}
 	else if (command == "netlock-pf-update")
 	{
+		// 'include', 'load anchor ... from' and 'table ... file' are the pf directives that read a file
+		// from disk; Eddie's generated rules never use them. Reject them so a caller cannot exfiltrate
+		// file contents through pfctl error output. Comment lines are skipped (the header is localized).
+		std::vector<std::string> configLines = StringToVector(StringToLower(params["config"]), '\n', true);
+		for (std::vector<std::string>::const_iterator i = configLines.begin(); i != configLines.end(); ++i)
+		{
+			if (StringStartsWith(*i, "#"))
+				continue;
+			if (StringContain(*i, "include") || StringContain(*i, "load") || StringContain(*i, "file"))
+			{
+				LogLocal("Rejected netlock-pf-update: config contains a file-reading directive");
+				ThrowException("Invalid netlock rules");
+			}
+		}
+
 		std::string pfPath = FsLocateExecutable("pfctl");
 		std::string tmpPath = FsWriteRootOnlyRuntimeFile("netlock_pf.conf", params["config"]);
 		std::vector<std::string> args;
@@ -396,11 +430,9 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 		if (interfaceId.empty())
 			ThrowException("Invalid interface name");
 
-		std::string keypairStopRequest = "wireguard_stop_" + id;
-
 		if (action == "stop")
 		{
-			m_keypair[keypairStopRequest] = "stop";
+			WireGuardStopRequest(id);
 		}
 		else if (action == "start")
 		{
@@ -417,6 +449,8 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 
 				std::string varRunPath = "/var/run/wireguard";
 				std::string interfaceAssigned = "";
+
+				WireGuardSession wireguardSession(this, id);
 
 				try
 				{
@@ -552,7 +586,7 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 						}
 
 						// Check stop requested
-						if (m_keypair.find(keypairStopRequest) != m_keypair.end())
+						if (WireGuardIsStopRequested(id))
 						{
 							ReplyCommand(commandId, "log:stop-requested");
 							break;
@@ -578,8 +612,6 @@ void Impl::Do(const std::string& commandId, const std::string& command, std::map
 					if (FsFileExists(sockPath))
 						FsFileDelete(sockPath);
 				}
-
-				m_keypair.erase(keypairStopRequest);
 
 				ReplyCommand(commandId, "log:end");
 			}			
@@ -622,34 +654,28 @@ bool Impl::ServiceInstall()
 	launchd += "        <key>ProgramArguments</key>\n";
 	launchd += "        <array>\n";
 
-	if (IsSecureServiceLocation(elevatedPath))
+	std::string servicePath = elevatedPath;
+	if (CanRunInPlace())
 	{
+		ServiceDirRemove();
 	}
 	else
 	{
-		std::string elevatedLauncherOrig = GetProcessPathCurrent() + "-service";
-
-		// /Library/PrivilegedHelperTools exists only once some privileged helper has been installed.
-		if (FsDirectoryCreate(FsFileGetDirectory(serviceLauncherPath)) == false)
+		// The service runs a copy of the helper and of the tools, see IBase::ServiceDirPrepare.
+		servicePath = ServiceDirPrepare();
+		if (servicePath == "")
 			return false;
-		if (FsFileCopy(elevatedLauncherOrig, serviceLauncherPath) == false)
-			return false;				
-		if (chown(serviceLauncherPath.c_str(), 0, 0) == -1)
-			return false;			
-		if (chmod(serviceLauncherPath.c_str(), 0700) == -1)
-			return false;			
-		if (IsSecureServiceLocation(serviceLauncherPath) == false)
-			return false;		
-
-		launchd += "            <string>" + StringXmlEncode(serviceLauncherPath) + "</string>\n";
 	}
 
-	// The runtime client->elevated gate reads integrity_service in both branches, so the
-	// snapshot must be stored regardless of whether a service launcher is used.
+	// Launcher installed by versions before 2.27.3.
+	if (FsFileExists(serviceLauncherPath))
+		FsFileDelete(serviceLauncherPath);
+
+	// List of hashes of the folder this service is installed from, read by the client gate.
 	if (IntegrityCheckUpdate("service") == false)
 		return false;
 
-	launchd += "            <string>" + StringXmlEncode(elevatedPath) + "</string>\n";
+	launchd += "            <string>" + StringXmlEncode(servicePath) + "</string>\n";
 	launchd += "            <string>mode=service</string>\n";
 	launchd += "        </array>\n";
 	launchd += "        <key>RunAtLoad</key>\n";
@@ -684,10 +710,13 @@ bool Impl::ServiceUninstall()
 		FsFileDelete(launchdPath);
 	}
 
+	// Launcher installed by versions before 2.27.3.
 	if (FsFileExists(serviceLauncherPath))
 	{
 		FsFileDelete(serviceLauncherPath);
 	}
+
+	ServiceDirRemove();
 
 	IntegrityCheckClean("service");
 
@@ -740,17 +769,13 @@ std::string Impl::StringEnsureNetworkServiceName(const std::string& str)
 
 std::string Impl::SystemWideDataPath()
 {
-	return "/Library/PrivilegedHelperTools/website.eddie.Helper.dat";
+	return "/Library/PrivilegedHelperTools/org.airvpn.eddie.ui.elevated.dat";
 }
 
-void Impl::AddTorCookiePaths(const std::string& torPath, const std::string& username, std::vector<std::string>& result)
+std::string Impl::GetServiceDir()
 {
-	if (username != "")
-	{
-		result.push_back("/Users/" + StringEnsureDirectoryName(username) + "/Library/Application Support/TorBrowser-Data/Tor/control_auth_cookie");
-	}
-
-	IBSD::AddTorCookiePaths(torPath, username, result);
+	// The privileged data directory (/var/run/eddie-vpn) is emptied at every boot.
+	return "/Library/PrivilegedHelperTools/org.airvpn.eddie.ui.elevated";
 }
 
 // --------------------------
@@ -771,6 +796,22 @@ std::string Impl::GetProcessPathOfId(int pid)
 	}
 }
 
+std::string Impl::GetUserNameOfId(const std::string& userId)
+{
+	char* end = NULL;
+	unsigned long id = strtoul(userId.c_str(), &end, 10);
+	if ((userId.empty()) || (*end != 0))
+		return "";
+
+	struct passwd pwd;
+	struct passwd* result = NULL;
+	char buffer[4096];
+	if ((getpwuid_r((uid_t)id, &pwd, buffer, sizeof(buffer), &result) != 0) || (result == NULL))
+		return "";
+
+	return std::string(pwd.pw_name);
+}
+
 pid_t Impl::GetParentProcessId(pid_t pid)
 {
 	struct kinfo_proc info;
@@ -781,16 +822,6 @@ pid_t Impl::GetParentProcessId(pid_t pid)
 	if (length == 0)
 		return 0;
 	return info.kp_eproc.e_ppid;
-}
-
-pid_t Impl::GetProcessIdOfName(const std::string& name)
-{
-	// TOFIX - Find a method without exec
-	ExecResult pidofResult = ExecEx(FsLocateExecutable("pgrep"), { "-x", name });
-	if (pidofResult.exit == 0)
-		return atoi(pidofResult.out.c_str());
-	else
-		return 0;
 }
 
 std::string Impl::StringEnsureInterfaceName(const std::string& str)
@@ -817,6 +848,12 @@ int Impl::GetSocketPeerPid(HSOCKET s)
 	if (getsockopt(s, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &peerPidLen) != 0)
 		return 0;
 	return (int)peerPid;
+}
+
+bool Impl::GetSocketPeerUid(HSOCKET s, uid_t& uid)
+{
+	gid_t gid = 0;
+	return (getpeereid(s, &uid, &gid) == 0);
 }
 
 // --------------------------
