@@ -74,6 +74,17 @@ namespace Eddie.Core.ConsoleEdition
 			string login = ProfileOptions.Get("login").Trim();
 			string password = ProfileOptions.Get("password").Trim();
 
+			string environmentLogin = (Environment.GetEnvironmentVariable("EDDIE_LOGIN") ?? "").Trim();
+			string environmentPassword = (Environment.GetEnvironmentVariable("EDDIE_PASSWORD") ?? "").Trim();
+			if (environmentLogin != "")
+				login = environmentLogin;
+			if (environmentPassword != "")
+				password = environmentPassword;
+			if (login != "")
+				ProfileOptions.Set("login", login);
+			if (password != "")
+				ProfileOptions.Set("password", password);
+
 			if ((login == "") || (password == ""))
 			{
 				Logs.Log(LogType.Info, LanguageManager.GetText(LanguageItems.ConsoleHelp));
